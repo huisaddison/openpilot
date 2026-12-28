@@ -10,6 +10,7 @@ from openpilot.cereal import log, custom
 from opendbc.car import structs
 from opendbc.car.hyundai.values import HyundaiFlags
 from openpilot.common.params import Params
+from openpilot.selfdrive.selfdrived.events import ET
 from openpilot.sunnypilot.mads.helpers import MadsSteeringModeOnBrake, read_steering_mode_param, MADS_NO_ACC_MAIN_BUTTON
 from openpilot.sunnypilot.mads.state import StateMachine, GEARS_ALLOW_PAUSED_SILENT
 
@@ -53,13 +54,12 @@ class ModularAssistiveDrivingSystem:
 
     # read params on init
     self.enabled_toggle = self.params.get_bool("Mads")
-    self.main_enabled_toggle = self.params.get_bool("MadsMainCruiseAllowed")
+    self.main_enabled_toggle = False
     self.steering_mode_on_brake = read_steering_mode_param(self.CP, self.CP_SP, self.params)
-    self.unified_engagement_mode = self.params.get_bool("MadsUnifiedEngagementMode")
+    self.unified_engagement_mode = True
 
   def read_params(self):
-    self.main_enabled_toggle = self.params.get_bool("MadsMainCruiseAllowed")
-    self.unified_engagement_mode = self.params.get_bool("MadsUnifiedEngagementMode")
+    pass
 
   def pedal_pressed_non_gas_pressed(self, CS: structs.CarState) -> bool:
     # ignore `pedalPressed` events caused by gas presses
@@ -80,6 +80,9 @@ class ModularAssistiveDrivingSystem:
   def block_unified_engagement_mode(self) -> bool:
     # UEM disabled
     if not self.unified_engagement_mode:
+      return True
+
+    if not self.selfdrive.enabled:
       return True
 
     if self.enabled:
@@ -167,18 +170,20 @@ class ModularAssistiveDrivingSystem:
         if CS.cruiseState.available and not self.selfdrive.CS_prev.cruiseState.available:
           self.events_sp.add(EventNameSP.lkasEnable)
 
+    if self.enabled and not self.selfdrive.enabled and self.selfdrive.enabled_prev:
+      if not self.events.contains(ET.IMMEDIATE_DISABLE):
+        self.events_sp.add(EventNameSP.lkasDisable)
+
     for be in CS.buttonEvents:
-      if be.type == ButtonType.cancel:
-        if not self.selfdrive.enabled and self.selfdrive.enabled_prev:
-          self.events_sp.add(EventNameSP.manualLongitudinalRequired)
+      if be.type == ButtonType.cancel and be.pressed:
+        if self.enabled and not self.selfdrive.enabled:
+          self.events_sp.add(EventNameSP.lkasDisable)
       if be.type == ButtonType.lkas and be.pressed and (CS.cruiseState.available or self.allow_always):
-        if self.enabled:
-          if self.selfdrive.enabled:
-            self.events_sp.add(EventNameSP.manualSteeringRequired)
-          else:
+        if not self.selfdrive.enabled:
+          if self.enabled:
             self.events_sp.add(EventNameSP.lkasDisable)
-        else:
-          self.events_sp.add(EventNameSP.lkasEnable)
+          else:
+            self.events_sp.add(EventNameSP.lkasEnable)
 
     if not CS.cruiseState.available and not self.no_main_cruise:
       self.events.remove(EventName.buttonEnable)

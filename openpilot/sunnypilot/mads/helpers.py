@@ -37,7 +37,7 @@ def read_steering_mode_param(CP: structs.CarParams, CP_SP: structs.CarParamsSP, 
   if get_mads_limited_brands(CP, CP_SP, params):
     return MadsSteeringModeOnBrake.DISENGAGE
 
-  return params.get("MadsSteeringMode", return_default=True)
+  return MadsSteeringModeOnBrake.REMAIN_ACTIVE
 
 
 def set_alternative_experience(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params: Params):
