@@ -22,6 +22,11 @@ on:
         required: false
         type: boolean
         default: false
+      target_branch:
+        description: 'Override target prebuilt branch name'
+        required: false
+        type: string
+        default: ''
 
 jobs:
   prepare_strategy:
@@ -58,7 +63,13 @@ jobs:
             echo "No exact strategy match found. Falling back to feature/fork logic."
             IS_FORK="${{ github.event.pull_request.head.repo.fork && 'true' || 'false' }}"
             FORK_SUFFIX=$( [[ "$IS_FORK" == "true" ]] && echo "-fork" || echo "" )
-            NEW_BRANCH="${BRANCH}${FORK_SUFFIX}-prebuilt"
+            if [[ -n "${{ inputs.target_branch }}" ]]; then
+              NEW_BRANCH="${{ inputs.target_branch }}"
+            elif [[ "$BRANCH" == "rav4-mads" && "$IS_FORK" != "true" ]]; then
+              NEW_BRANCH="rav4-mads-mod"
+            else
+              NEW_BRANCH="${BRANCH}${FORK_SUFFIX}-prebuilt"
+            fi
 
             echo "new_branch=$NEW_BRANCH" >> $GITHUB_OUTPUT
             echo "version=$BUILD" >> $GITHUB_OUTPUT
