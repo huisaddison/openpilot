@@ -30,7 +30,7 @@ class SunnylinkHeader(Widget):
     self._title = UnifiedLabel(
       text="🚀 sunnylink 🚀",
       font_size=90,
-      font_weight=FontWeight.AUDIOWIDE,
+      font_weight=FontWeight.DISPLAY,
       text_color=rl.WHITE,
       alignment=TextAlignment.CENTER,
       alignment_vertical=TextAlignmentVertical.TOP,

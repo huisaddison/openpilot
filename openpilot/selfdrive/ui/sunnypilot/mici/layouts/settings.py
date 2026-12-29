@@ -22,11 +22,7 @@ BIG_ICON_SIZE = 110
 class SunnylinkBigButton(SettingsBigButton):
   def __init__(self, *args, **kwargs):
     super().__init__(*args, **kwargs)
-    self._label.set_font_weight(FontWeight.AUDIOWIDE)
-
-  def _get_label_font_size(self):
-    # Audiowide runs wider than Inter: "sunnylink" wraps to two lines at 64
-    return 56
+    self._label.set_font_weight(FontWeight.DISPLAY)
 
 
 class SettingsLayoutSP(OP.SettingsLayout):
