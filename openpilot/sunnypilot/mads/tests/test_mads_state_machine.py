@@ -11,6 +11,7 @@ from opendbc.car import structs
 from opendbc.car.toyota.values import CAR
 from openpilot.common.realtime import DT_CTRL
 from openpilot.selfdrive.car.car_events import CarEvents
+from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
 from openpilot.selfdrive.selfdrived.events import ET, NormalPermanentAlert, Events
 from openpilot.selfdrive.selfdrived.state import StateMachine as SelfdriveStateMachine
 from openpilot.sunnypilot.mads.helpers import MadsSteeringModeOnBrake
@@ -20,6 +21,7 @@ from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP, EVENTS_SP
 from openpilot.common.test import OpenpilotTestCase
 
 State = custom.ModularAssistiveDrivingSystem.ModularAssistiveDrivingSystemState
+AudibleAlert = log.SelfdriveState.AudibleAlert
 ButtonType = structs.CarState.ButtonEvent.Type
 EventName = log.OnroadEvent.EventName
 EventNameSP = custom.OnroadEventSP.EventName
@@ -45,14 +47,20 @@ def make_event(event_types):
 
 class MockMADS:
   def __init__(self, mocker):
+    self.main_enabled_toggle = False
     self.selfdrive = mocker.MagicMock()
+    self.selfdrive.enabled = False
     self.selfdrive.state_machine = mocker.MagicMock()
+    self.selfdrive.state_machine.current_alert_types = [ET.PERMANENT]
     self.selfdrive.events = Events()
     self.selfdrive.events_sp = EventsSP()
 
 
 class TestMADSStateMachine(OpenpilotTestCase):
   def setup_method(self):
+    prev = EVENTS_SP[EventNameSP.lkasEnable]
+    EVENTS_SP[EventNameSP.lkasEnable] = ORIG_LKAS_ENABLE_EVENT
+    self.addCleanup(EVENTS_SP.__setitem__, EventNameSP.lkasEnable, prev)
     mocker = self._fixture("mocker")
     self.mads = MockMADS(mocker)
     self.state_machine = StateMachine(self.mads)
@@ -63,6 +71,7 @@ class TestMADSStateMachine(OpenpilotTestCase):
   def clear_events(self):
     self.events.clear()
     self.events_sp.clear()
+    self.mads.selfdrive.state_machine.current_alert_types = [ET.PERMANENT]
 
   def test_immediate_disable(self):
     for state in ALL_STATES:
@@ -86,7 +95,8 @@ class TestMADSStateMachine(OpenpilotTestCase):
     paused_events = (EventNameSP.silentLkasDisable, )
     for state in ALL_STATES:
       for et in MAINTAIN_STATES[state]:
-        self.events_sp.add(make_event([et, ET.USER_DISABLE]))
+        if et is not None:
+          self.events_sp.add(make_event([et]))
         for en in paused_events:
           self.events_sp.add(en)
           self.state_machine.state = state
@@ -94,6 +104,55 @@ class TestMADSStateMachine(OpenpilotTestCase):
           final_state = State.paused if self.events_sp.has(en) and state != State.disabled else State.disabled
           assert self.state_machine.state == final_state
           self.clear_events()
+
+  def test_non_silent_user_disable_overrides_silent_lkas_disable(self):
+    for state in (State.enabled, State.paused, State.softDisabling, State.overriding):
+      for source in ("events_sp", "events"):
+        with self.subTest(state=state, source=source):
+          self.state_machine.state = state
+          self.events_sp.add(EventNameSP.silentLkasDisable)
+          if source == "events_sp":
+            self.events_sp.add(EventNameSP.lkasDisable)
+          else:
+            self.events.add(EventName.parkBrake)
+          self.state_machine.update()
+          assert self.state_machine.state == State.disabled
+          assert self.mads.selfdrive.state_machine.current_alert_types.count(ET.USER_DISABLE) == 1
+          self.clear_events()
+
+  def test_immediate_disable_overrides_user_and_silent_disable(self):
+    for state in (State.enabled, State.paused, State.softDisabling, State.overriding):
+      for user_event in (EventNameSP.silentLkasDisable, EventNameSP.lkasDisable):
+        with self.subTest(state=state, user_event=user_event):
+          self.state_machine.state = state
+          self.events_sp.add(user_event)
+          self.events_sp.add(EventNameSP.controlsMismatchLateral)
+          self.state_machine.update()
+          assert self.state_machine.state == State.disabled
+          cat = self.mads.selfdrive.state_machine.current_alert_types
+          assert cat.count(ET.IMMEDIATE_DISABLE) == 1
+          assert ET.USER_DISABLE not in cat
+          self.clear_events()
+
+  def test_disabled_entry_guards(self):
+    for blocker in (EventNameSP.controlsMismatchLateral, EventNameSP.lkasDisable):
+      with self.subTest(blocker=blocker):
+        self.state_machine.state = State.disabled
+        self.events_sp.add(EventNameSP.lkasEnable)
+        self.events_sp.add(blocker)
+        self.state_machine.update()
+        assert self.state_machine.state == State.disabled
+        self.clear_events()
+
+    for main_enabled_toggle, expected_state in ((False, State.disabled), (True, State.paused)):
+      with self.subTest(main_enabled_toggle=main_enabled_toggle):
+        self.mads.main_enabled_toggle = main_enabled_toggle
+        self.state_machine.state = State.disabled
+        self.events_sp.add(EventNameSP.lkasEnable)
+        self.events.add(EventName.wrongGear)
+        self.state_machine.update()
+        assert self.state_machine.state == expected_state
+        self.clear_events()
 
   def test_soft_disable(self):
     for state in ALL_STATES:
@@ -164,6 +223,10 @@ def _make_cs(
   v_ego=15.0,
   gear_shifter=GearShifter.drive,
   steer_fault_permanent=False,
+  steer_fault_temporary=False,
+  door_open=False,
+  seatbelt_unlatched=False,
+  parking_brake=False,
   button_events=(),
 ):
   cs = structs.CarState()
@@ -176,6 +239,10 @@ def _make_cs(
   cs.vEgo = v_ego
   cs.gearShifter = gear_shifter
   cs.steerFaultPermanent = steer_fault_permanent
+  cs.steerFaultTemporary = steer_fault_temporary
+  cs.doorOpen = door_open
+  cs.seatbeltUnlatched = seatbelt_unlatched
+  cs.parkingBrake = parking_brake
   cs.buttonEvents = list(button_events)
   return cs
 
@@ -415,4 +482,201 @@ class TestMADSDualContextStateMachine(OpenpilotTestCase):
       self._step(_make_cs(cruise_available=True, cruise_enabled=False, v_ego=0.0, standstill=True, gear_shifter=GearShifter.drive))
       assert self.mads.state_machine.state == State.enabled
       assert self.mads.enabled and self.mads.active
+
+  def _process_alerts(self, am, frame, cs):
+    clear_event_types = set()
+    if ET.WARNING not in self.sd.state_machine.current_alert_types:
+      clear_event_types.add(ET.WARNING)
+    if self.sd.enabled or (ET.NO_ENTRY not in (c := self.sd.state_machine.current_alert_types) and (ET.ENABLE in c or ET.USER_DISABLE in c)):
+      clear_event_types.add(ET.NO_ENTRY)
+    callback_args = [self.CP, cs, self.sd.sm, False, self.sd.state_machine.soft_disable_timer, None]
+    alerts = self.sd.events.create_alerts(self.sd.state_machine.current_alert_types, callback_args)
+    alerts_sp = self.sd.events_sp.create_alerts(self.sd.state_machine.current_alert_types, callback_args)
+    am.add_many(frame, alerts + alerts_sp)
+    am.process_alerts(frame, clear_event_types)
+
+  def test_lat_only_same_frame_pause_and_main_cruise_off_disables_and_chimes(self):
+    cases = (
+      ("door_open_standstill", {"standstill": True, "v_ego": 0.0, "door_open": True}),
+      ("seatbelt_standstill", {"standstill": True, "v_ego": 0.0, "seatbelt_unlatched": True}),
+      ("park_standstill", {"standstill": True, "v_ego": 0.0, "gear_shifter": GearShifter.park}),
+      ("reverse_moving", {"standstill": False, "v_ego": 1.0, "gear_shifter": GearShifter.reverse}),
+      ("park_brake_moving", {"standstill": False, "v_ego": 5.0, "parking_brake": True}),
+    )
+    for name, pause_kwargs in cases:
+      with self.subTest(case=name):
+        self._reset()
+        am = AlertManager()
+        self._enter_lat_only()
+
+        # Prime AlertManager with silentLkasDisable inserted before lkasDisable to catch tie-break muting.
+        pause_cs = _make_cs(cruise_available=True, cruise_enabled=False, standstill=True, v_ego=0.0, door_open=True)
+        self._step(pause_cs)
+        assert self.mads.state_machine.state == State.paused
+        self._process_alerts(am, 1, pause_cs)
+        assert "silentLkasDisable/userDisable" in am.alerts
+
+        resume_cs = _make_cs(cruise_available=True, cruise_enabled=False, standstill=True, v_ego=0.0)
+        self._step(resume_cs)
+        assert self.mads.state_machine.state == State.enabled
+        self._process_alerts(am, 2, resume_cs)
+
+        exit_cs = _make_cs(cruise_available=False, cruise_enabled=False, **pause_kwargs)
+        assert self._step(exit_cs) == "OFF"
+        self._process_alerts(am, 100, exit_cs)
+        assert self.mads.state_machine.state == State.disabled
+        assert not self.sd.events_sp.has(EventNameSP.silentLkasDisable)
+        assert self.sd.events_sp.events.count(EventNameSP.lkasDisable) == 1
+        assert self.sd.state_machine.current_alert_types.count(ET.USER_DISABLE) == 1
+        assert am.current_alert.audible_alert == AudibleAlert.disengage
+
+        self.sd.sm['pandaStates'][0].controlsAllowedLateral = False
+        for _ in range(5):
+          assert self._step(_make_cs(cruise_available=False, cruise_enabled=False)) == "OFF"
+          assert self.mads.state_machine.state == State.disabled
+          assert not self.mads.enabled and not self.mads.active
+          assert self.mads.lateral_mismatch_counter == 0
+
+  def test_lat_only_paused_main_cruise_off_and_level_recovery(self):
+    self._enter_lat_only()
+    self._step(_make_cs(cruise_available=True, cruise_enabled=False, v_ego=0.0, standstill=True, gear_shifter=GearShifter.park))
+    assert self.mads.state_machine.state == State.paused
+
+    assert self._step(_make_cs(cruise_available=False, cruise_enabled=False, v_ego=0.0, standstill=True, gear_shifter=GearShifter.park)) == "OFF"
+    assert self.mads.state_machine.state == State.disabled
+    assert not self.mads.enabled and not self.mads.active
+    assert self.sd.events_sp.events.count(EventNameSP.lkasDisable) == 1
+
+    # Level-enforced recovery if already paused while CS_prev.cruiseState.available is False.
+    self._reset()
+    self._enter_lat_only()
+    self._step(_make_cs(cruise_available=True, cruise_enabled=False, v_ego=0.0, standstill=True, gear_shifter=GearShifter.park))
+    assert self.mads.state_machine.state == State.paused
+    self.sd.CS_prev = _make_cs(cruise_available=False, cruise_enabled=False, v_ego=0.0, standstill=True, gear_shifter=GearShifter.park)
+    assert self._step(_make_cs(cruise_available=False, cruise_enabled=False, v_ego=0.0, standstill=True, gear_shifter=GearShifter.park)) == "OFF"
+    assert self.mads.state_machine.state == State.disabled
+    assert self.sd.events_sp.events.count(EventNameSP.lkasDisable) == 1
+    assert self._step(_make_cs(cruise_available=False, cruise_enabled=False, v_ego=0.0, standstill=True, gear_shifter=GearShifter.drive)) == "OFF"
+    assert self.mads.state_machine.state == State.disabled
+
+  def test_lat_only_same_frame_pause_and_lta_or_cancel_exits_to_armed(self):
+    pause_cases = (
+      ("door_open", {"standstill": True, "v_ego": 0.0, "door_open": True}),
+      ("park", {"standstill": True, "v_ego": 0.0, "gear_shifter": GearShifter.park}),
+      ("reverse", {"standstill": False, "v_ego": 1.0, "gear_shifter": GearShifter.reverse}),
+      ("park_brake", {"standstill": False, "v_ego": 5.0, "parking_brake": True}),
+    )
+    for btn_type in (ButtonType.lkas, ButtonType.cancel):
+      for name, pause_kwargs in pause_cases:
+        with self.subTest(button=btn_type, case=name):
+          self._reset()
+          self._enter_lat_only()
+          exit_cs = _make_cs(cruise_available=True, cruise_enabled=False, button_events=[_btn(btn_type, True)], **pause_kwargs)
+          assert self._step(exit_cs) == "ARMED"
+          assert self.mads.state_machine.state == State.disabled
+          assert not self.sd.events_sp.has(EventNameSP.silentLkasDisable)
+          assert self.sd.events_sp.events.count(EventNameSP.lkasDisable) == 1
+          assert self._step(_make_cs(cruise_available=True, cruise_enabled=False)) == "ARMED"
+          assert self.mads.state_machine.state == State.disabled
+
+  def test_armed_lta_with_no_entry_refuses_without_paused_latch_or_spam(self):
+    cases = (
+      ("park", {"v_ego": 0.0, "standstill": True, "gear_shifter": GearShifter.park}),
+      ("reverse", {"v_ego": 0.0, "standstill": True, "gear_shifter": GearShifter.reverse}),
+      ("door_open_moving", {"v_ego": 10.0, "standstill": False, "door_open": True}),
+      ("seatbelt_moving", {"v_ego": 10.0, "standstill": False, "seatbelt_unlatched": True}),
+    )
+    for name, kw in cases:
+      with self.subTest(case=name):
+        self._reset()
+        self._enter_armed()
+        assert self._step(_make_cs(cruise_available=True, cruise_enabled=False, button_events=[_btn(ButtonType.lkas, True)], **kw)) == "ARMED"
+        assert self.mads.state_machine.state == State.disabled
+        assert not self.mads.enabled
+        assert ET.NO_ENTRY in self.sd.state_machine.current_alert_types
+
+        # Subsequent ticks without LTA must not re-trigger NO_ENTRY spam or latch into State.paused.
+        assert self._step(_make_cs(cruise_available=True, cruise_enabled=False, **kw)) == "ARMED"
+        assert self.mads.state_machine.state == State.disabled
+        assert ET.NO_ENTRY not in self.sd.state_machine.current_alert_types
+
+        # Clearing the condition must remain ARMED instead of silently engaging lateral.
+        assert self._step(_make_cs(cruise_available=True, cruise_enabled=False)) == "ARMED"
+        assert self.mads.state_machine.state == State.disabled
+        assert not self.mads.enabled and not self.mads.active
+
+  def test_lon_and_lat_exits_cleanly_on_reverse_park_brake_main_cruise_off_and_soft_disable(self):
+    # reverseGear exit
+    self._reset()
+    self._enter_lon_and_lat_from_armed()
+    assert self._step(_make_cs(cruise_available=True, cruise_enabled=True, v_ego=1.0, gear_shifter=GearShifter.reverse)) == "ARMED"
+    assert self.mads.state_machine.state == State.disabled
+    assert self.sd.events.has(EventName.reverseGear)
+    assert not self.sd.events_sp.has(EventNameSP.silentReverseGear)
+    assert not self.sd.events_sp.has(EventNameSP.silentLkasDisable)
+    assert self.sd.events_sp.events.count(EventNameSP.lkasDisable) == 1
+    assert self.sd.state_machine.current_alert_types.count(ET.USER_DISABLE) == 1
+    assert self._step(_make_cs(cruise_available=True, cruise_enabled=False)) == "ARMED"
+
+    # parkBrake exit
+    self._reset()
+    self._enter_lon_and_lat_from_armed()
+    assert self._step(_make_cs(cruise_available=True, cruise_enabled=True, v_ego=5.0, parking_brake=True)) == "ARMED"
+    assert self.mads.state_machine.state == State.disabled
+    assert self.sd.events.has(EventName.parkBrake)
+    assert not self.sd.events_sp.has(EventNameSP.silentParkBrake)
+    assert not self.sd.events_sp.has(EventNameSP.silentLkasDisable)
+    assert self.sd.events_sp.events.count(EventNameSP.lkasDisable) == 1
+    assert self.sd.state_machine.current_alert_types.count(ET.USER_DISABLE) == 1
+    assert self._step(_make_cs(cruise_available=True, cruise_enabled=False)) == "ARMED"
+
+    # Main Cruise OFF alone and paired with reverse / parkBrake
+    for name, extra in (
+      ("alone", {}),
+      ("with_reverse", {"v_ego": 1.0, "gear_shifter": GearShifter.reverse}),
+      ("with_park_brake", {"v_ego": 5.0, "parking_brake": True}),
+    ):
+      with self.subTest(main_cruise_off=name):
+        self._reset()
+        self._enter_lon_and_lat_from_armed()
+        assert self._step(_make_cs(cruise_available=False, cruise_enabled=False, **extra)) == "OFF"
+        assert self.mads.state_machine.state == State.disabled
+        assert self.sd.events_sp.events.count(EventNameSP.lkasDisable) == 1
+        assert not self.sd.events_sp.has(EventNameSP.silentLkasDisable)
+
+    # 3.0s softDisabling expiry while doorOpen at standstill
+    self._reset()
+    self._enter_lon_and_lat_from_armed()
+    sd_cs = _make_cs(cruise_available=True, cruise_enabled=True, v_ego=0.0, standstill=True, door_open=True)
+    self._step(sd_cs)
+    assert self.mads.state_machine.state == State.softDisabling
+    for _ in range(int(SOFT_DISABLE_TIME / DT_CTRL) - 1):
+      self._step(sd_cs)
+      assert self.mads.state_machine.state == State.softDisabling
+    assert self._step(sd_cs) == "ARMED"
+    assert self.mads.state_machine.state == State.disabled
+    assert not self.sd.enabled and not self.mads.enabled
+    assert not self.sd.events_sp.has(EventNameSP.lkasDisable)
+    assert not self.sd.events_sp.has(EventNameSP.silentLkasDisable)
+    assert self._step(_make_cs(cruise_available=True, cruise_enabled=False, v_ego=0.0, standstill=True)) == "ARMED"
+
+  def test_lat_only_same_frame_pause_and_immediate_disable(self):
+    self._enter_lat_only()
+    fault_cs = _make_cs(cruise_available=True, cruise_enabled=False, v_ego=0.0, standstill=True, door_open=True, steer_fault_permanent=True)
+    assert self._step(fault_cs) == "ARMED"
+    assert self.mads.state_machine.state == State.disabled
+    assert self.sd.state_machine.current_alert_types.count(ET.IMMEDIATE_DISABLE) == 1
+    assert ET.USER_DISABLE not in self.sd.state_machine.current_alert_types
+    assert not self.sd.events_sp.has(EventNameSP.silentLkasDisable)
+
+  def test_armed_same_frame_lta_and_cancel_and_duplicate_lta(self):
+    self._enter_armed()
+    both_cs = _make_cs(cruise_available=True, cruise_enabled=False, button_events=[_btn(ButtonType.lkas, True), _btn(ButtonType.cancel, True)])
+    assert self._step(both_cs) == "ARMED"
+    assert self.mads.state_machine.state == State.disabled
+    assert not self.sd.events_sp.has(EventNameSP.lkasEnable)
+
+    dup_cs = _make_cs(cruise_available=True, cruise_enabled=False, button_events=[_btn(ButtonType.lkas, True), _btn(ButtonType.lkas, True)])
+    assert self._step(dup_cs) == "LAT_ONLY"
+    assert self.sd.events_sp.events.count(EventNameSP.lkasEnable) == 1
 

@@ -69,10 +69,13 @@ class ModularAssistiveDrivingSystem:
     return False
 
   def should_silent_lkas_enable(self, CS: structs.CarState) -> bool:
+    if not CS.cruiseState.available and not self.no_main_cruise and not self.allow_always:
+      return False
+
     if self.steering_mode_on_brake == MadsSteeringModeOnBrake.PAUSE and (CS.brakePressed or CS.regenBraking or self.pedal_pressed_non_gas_pressed(CS)):
       return False
 
-    if self.events_sp.contains_in_list(GEARS_ALLOW_PAUSED_SILENT):
+    if self.events_sp.contains_in_list(GEARS_ALLOW_PAUSED_SILENT) or self.state_machine.check_contains(ET.NO_ENTRY):
       return False
 
     return True
@@ -101,8 +104,12 @@ class ModularAssistiveDrivingSystem:
       self.events.remove(EventName.wrongCarMode)
 
   def transition_paused_state(self):
-    if self.state_machine.state != State.paused:
+    if self.state_machine.state != State.paused and not self.events_sp.has(EventNameSP.silentLkasDisable):
       self.events_sp.add(EventNameSP.silentLkasDisable)
+
+  def add_lkas_disable(self):
+    if not self.events_sp.has(EventNameSP.lkasDisable):
+      self.events_sp.add(EventNameSP.lkasDisable)
 
   def replace_event(self, old_event: int, new_event: int):
     self.events.remove(old_event)
@@ -120,7 +127,7 @@ class ModularAssistiveDrivingSystem:
       self.lateral_mismatch_counter += 1
 
   def update_events(self, CS: structs.CarState):
-    if not self.selfdrive.enabled and self.enabled:
+    if not self.selfdrive.enabled and not self.selfdrive.enabled_prev and self.enabled:
       if CS.standstill:
         if self.events.has(EventName.doorOpen):
           self.replace_event(EventName.doorOpen, EventNameSP.silentDoorOpen)
@@ -171,32 +178,39 @@ class ModularAssistiveDrivingSystem:
           self.events_sp.add(EventNameSP.lkasEnable)
 
     if self.enabled and not self.selfdrive.enabled and self.selfdrive.enabled_prev:
-      if not self.events.contains(ET.IMMEDIATE_DISABLE):
-        self.events_sp.add(EventNameSP.lkasDisable)
+      soft_disable_expired = (
+        self.state_machine.state == State.softDisabling
+        and self.selfdrive.state_machine.soft_disable_timer <= 0
+        and self.state_machine.check_contains(ET.SOFT_DISABLE)
+      )
+      if not self.state_machine.check_contains(ET.IMMEDIATE_DISABLE) and not soft_disable_expired:
+        self.add_lkas_disable()
 
-    for be in CS.buttonEvents:
-      if be.type == ButtonType.cancel and be.pressed:
-        if self.enabled and not self.selfdrive.enabled and not self.selfdrive.enabled_prev:
-          self.events_sp.add(EventNameSP.lkasDisable)
-      if be.type == ButtonType.lkas and be.pressed and (CS.cruiseState.available or self.allow_always):
-        if not self.selfdrive.enabled and not self.selfdrive.enabled_prev:
-          if self.enabled:
-            self.events_sp.add(EventNameSP.lkasDisable)
-          else:
-            self.events_sp.add(EventNameSP.lkasEnable)
+    cancel_pressed = any(be.type == ButtonType.cancel and be.pressed for be in CS.buttonEvents)
+    lkas_pressed = any(be.type == ButtonType.lkas and be.pressed for be in CS.buttonEvents)
+
+    if cancel_pressed and self.enabled and not self.selfdrive.enabled and not self.selfdrive.enabled_prev:
+      self.add_lkas_disable()
+
+    if lkas_pressed and (CS.cruiseState.available or self.allow_always):
+      if not self.selfdrive.enabled and not self.selfdrive.enabled_prev:
+        if self.enabled:
+          self.add_lkas_disable()
+        elif not cancel_pressed and not self.events_sp.has(EventNameSP.lkasEnable):
+          self.events_sp.add(EventNameSP.lkasEnable)
 
     if not CS.cruiseState.available and not self.no_main_cruise:
       self.events.remove(EventName.buttonEnable)
-      if self.selfdrive.CS_prev.cruiseState.available:
-        self.events_sp.add(EventNameSP.lkasDisable)
+      if self.enabled and (self.selfdrive.CS_prev.cruiseState.available or not self.allow_always):
+        self.add_lkas_disable()
 
     if self.steering_mode_on_brake == MadsSteeringModeOnBrake.DISENGAGE:
       if self.pedal_pressed_non_gas_pressed(CS):
         if self.enabled:
-          self.events_sp.add(EventNameSP.lkasDisable)
+          self.add_lkas_disable()
         else:
           # block lkasEnable if being sent, then send pedalPressedAlertOnly event
-          if self.events_sp.contains(EventNameSP.lkasEnable):
+          if self.events_sp.has(EventNameSP.lkasEnable):
             self.events_sp.remove(EventNameSP.lkasEnable)
             self.events_sp.add(EventNameSP.pedalPressedAlertOnly)
 
@@ -211,6 +225,11 @@ class ModularAssistiveDrivingSystem:
     self.events.remove(EventName.buttonCancel)
     self.events.remove(EventName.pedalPressed)
     self.events.remove(EventName.wrongCruiseMode)
+
+    if self.events_sp.has(EventNameSP.silentLkasDisable) and (
+      self.state_machine.has_non_silent_user_disable() or self.state_machine.check_contains(ET.IMMEDIATE_DISABLE)
+    ):
+      self.events_sp.remove(EventNameSP.silentLkasDisable)
 
   def update(self, CS: structs.CarState):
     if not self.enabled_toggle:

@@ -25,6 +25,7 @@ GEARS_ALLOW_PAUSED = [EventName.wrongGear, EventName.reverseGear, EventName.brak
 
 class StateMachine:
   def __init__(self, mads):
+    self.mads = mads
     self.selfdrive = mads.selfdrive
     self.ss_state_machine = mads.selfdrive.state_machine
     self._events = mads.selfdrive.events
@@ -32,9 +33,22 @@ class StateMachine:
 
     self.state = State.disabled
 
+  def append_alert_type(self, alert_type):
+    if alert_type not in self.ss_state_machine.current_alert_types:
+      self.ss_state_machine.current_alert_types.append(alert_type)
+
   def add_current_alert_types(self, alert_type):
     if not self.selfdrive.enabled:
-      self.ss_state_machine.current_alert_types.append(alert_type)
+      self.append_alert_type(alert_type)
+
+  def has_non_silent_user_disable(self) -> bool:
+    if self._events.contains(ET.USER_DISABLE):
+      return True
+    mapping = self._events_sp.get_events_mapping()
+    return any(
+      e != EventNameSP.silentLkasDisable and ET.USER_DISABLE in mapping.get(e, {})
+      for e in self._events_sp.names
+    )
 
   def check_contains(self, event_type: str) -> bool:
     return bool(self._events.contains(event_type) or self._events_sp.contains(event_type))
@@ -49,17 +63,17 @@ class StateMachine:
 
     # ENABLED, SOFT DISABLING, PAUSED, OVERRIDING
     if self.state != State.disabled:
-      # user and immediate disable always have priority in a non-disabled state
-      if self.check_contains(ET.USER_DISABLE):
-        if self._events_sp.has(EventNameSP.silentLkasDisable):
+      # immediate and user disable always have priority in a non-disabled state
+      if self.check_contains(ET.IMMEDIATE_DISABLE):
+        self.state = State.disabled
+        self.add_current_alert_types(ET.IMMEDIATE_DISABLE)
+
+      elif self.check_contains(ET.USER_DISABLE):
+        if self._events_sp.has(EventNameSP.silentLkasDisable) and not self.has_non_silent_user_disable():
           self.state = State.paused
         else:
           self.state = State.disabled
-        self.ss_state_machine.current_alert_types.append(ET.USER_DISABLE)
-
-      elif self.check_contains(ET.IMMEDIATE_DISABLE):
-        self.state = State.disabled
-        self.add_current_alert_types(ET.IMMEDIATE_DISABLE)
+        self.append_alert_type(ET.USER_DISABLE)
 
       else:
         # ENABLED
@@ -68,7 +82,7 @@ class StateMachine:
             self.state = State.softDisabling
             if not self.selfdrive.enabled:
               self.ss_state_machine.soft_disable_timer = int(SOFT_DISABLE_TIME / DT_CTRL)
-              self.ss_state_machine.current_alert_types.append(ET.SOFT_DISABLE)
+              self.append_alert_type(ET.SOFT_DISABLE)
 
           elif self.check_contains(ET.OVERRIDE_LATERAL):
             self.state = State.overriding
@@ -84,7 +98,7 @@ class StateMachine:
             self.add_current_alert_types(ET.SOFT_DISABLE)
 
           elif self.ss_state_machine.soft_disable_timer <= 0:
-            self.state = State.disabled
+            self.state = State.enabled if bool(self.selfdrive.enabled) else State.disabled
 
         # PAUSED
         elif self.state == State.paused:
@@ -105,21 +119,22 @@ class StateMachine:
             self.state = State.softDisabling
             if not self.selfdrive.enabled:
               self.ss_state_machine.soft_disable_timer = int(SOFT_DISABLE_TIME / DT_CTRL)
-              self.ss_state_machine.current_alert_types.append(ET.SOFT_DISABLE)
+              self.append_alert_type(ET.SOFT_DISABLE)
           elif not self.check_contains(ET.OVERRIDE_LATERAL):
             self.state = State.enabled
           else:
-            self.ss_state_machine.current_alert_types += [ET.OVERRIDE_LATERAL]
+            self.add_current_alert_types(ET.OVERRIDE_LATERAL)
 
     # DISABLED
     elif self.state == State.disabled:
       if self.check_contains(ET.ENABLE):
         if self.check_contains(ET.NO_ENTRY):
-          if self.check_contains_in_list():
+          if (getattr(self.mads, 'main_enabled_toggle', False) and self.check_contains_in_list()
+              and not self.check_contains(ET.IMMEDIATE_DISABLE) and not self.has_non_silent_user_disable()):
             self.state = State.paused
           self.add_current_alert_types(ET.NO_ENTRY)
 
-        else:
+        elif not self.check_contains(ET.IMMEDIATE_DISABLE) and not self.has_non_silent_user_disable():
           if self.check_contains(ET.OVERRIDE_LATERAL):
             self.state = State.overriding
           else:
