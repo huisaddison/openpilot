@@ -176,10 +176,10 @@ class ModularAssistiveDrivingSystem:
 
     for be in CS.buttonEvents:
       if be.type == ButtonType.cancel and be.pressed:
-        if self.enabled and not self.selfdrive.enabled:
+        if self.enabled and not self.selfdrive.enabled and not self.selfdrive.enabled_prev:
           self.events_sp.add(EventNameSP.lkasDisable)
       if be.type == ButtonType.lkas and be.pressed and (CS.cruiseState.available or self.allow_always):
-        if not self.selfdrive.enabled:
+        if not self.selfdrive.enabled and not self.selfdrive.enabled_prev:
           if self.enabled:
             self.events_sp.add(EventNameSP.lkasDisable)
           else:

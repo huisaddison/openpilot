@@ -357,17 +357,20 @@ class TestMADSDualContextStateMachine(OpenpilotTestCase):
   def test_lon_and_lat_brake_and_cancel_exit_uniformly_to_armed(self):
     cases = (
       ("from_armed_brake", self._enter_lon_and_lat_from_armed, _make_cs(cruise_available=True, cruise_enabled=False, brake_pressed=True)),
-      # Toyota TSS 2.5 Stock ACC sends no ButtonType.cancel on CAN; only CRUISE_ACTIVE drops.
-      ("from_armed_cancel", self._enter_lon_and_lat_from_armed, _make_cs(cruise_available=True, cruise_enabled=False)),
+      ("from_armed_cancel_pcm_only", self._enter_lon_and_lat_from_armed, _make_cs(cruise_available=True, cruise_enabled=False)),
+      ("from_armed_cancel_btn_same_frame", self._enter_lon_and_lat_from_armed,
+       _make_cs(cruise_available=True, cruise_enabled=False, button_events=[_btn(ButtonType.cancel, True)])),
       ("from_lat_only_brake", self._enter_lon_and_lat_from_lat_only, _make_cs(cruise_available=True, cruise_enabled=False, brake_pressed=True)),
-      ("from_lat_only_cancel", self._enter_lon_and_lat_from_lat_only, _make_cs(cruise_available=True, cruise_enabled=False)),
+      ("from_lat_only_cancel_pcm_only", self._enter_lon_and_lat_from_lat_only, _make_cs(cruise_available=True, cruise_enabled=False)),
+      ("from_lat_only_cancel_btn_same_frame", self._enter_lon_and_lat_from_lat_only,
+       _make_cs(cruise_available=True, cruise_enabled=False, button_events=[_btn(ButtonType.cancel, True)])),
     )
     for name, enter, exit_cs in cases:
       with self.subTest(case=name):
         self._reset()
         enter()
         assert self._step(exit_cs) == "ARMED"
-        assert self.sd.events_sp.has(EventNameSP.lkasDisable)
+        assert self.sd.events_sp.events.count(EventNameSP.lkasDisable) == 1
         assert not self.sd.enabled and not self.mads.enabled and not self.mads.active
 
   def test_main_cruise_off_exits_to_off_from_all_non_off_states(self):
