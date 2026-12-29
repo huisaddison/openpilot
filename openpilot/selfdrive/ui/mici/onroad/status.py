@@ -35,6 +35,12 @@ class StatusFade:
       self._weights.update(np.array([status == s for s in STATUSES], dtype=float))
     return self._weights.x
 
+  def reset(self) -> None:
+    self._weights.x[:] = 0.0
+    self._weights.initialized = False
+    self._frame = -1
+    self._override_time = float('-inf')
+
   def weight(self, status: UIStatus) -> float:
     return float(self._update()[STATUSES.index(status)])
 

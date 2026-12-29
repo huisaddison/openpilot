@@ -187,6 +187,10 @@ class AugmentedRoadView(CameraView):
     self._driver_state_renderer = DriverStateRenderer(background=False)
     self._status = StatusFade(0.1)
     self._confidence_ball = ConfidenceBall()
+    self._confidence_ball.set_hidden(True, instant=True)
+    self._show_navigation = False
+    self._side_panel = 0
+    self._side_panel_filter = FirstOrderFilter(0.0, 0.1, 1 / gui_app.target_fps)
     self._offroad_label = UnifiedLabel("start the car", 46, FontWeight.DISPLAY,
                                        text_color=rl.Color(255, 255, 255, 255),
                                        alignment=TextAlignment.LEFT,
@@ -196,7 +200,45 @@ class AugmentedRoadView(CameraView):
                                           text_color=rl.Color(255, 255, 255, int(255 * 0.65)),
                                           alignment=TextAlignment.LEFT)
 
-    self._fade_texture = gui_app.texture("icons_mici/onroad/onroad_fade.png")
+    self._fade_texture = gui_app.texture("icons_mici/onroad/onroad_fade.png", gui_app.width, gui_app.height, keep_aspect_ratio=False)
+    ui_state.add_offroad_transition_callback(self._reset_unarmed_ui_state)
+
+  def _reset_unarmed_ui_state(self) -> None:
+    self._side_panel = 0
+    self._side_panel_filter.x = 0.0
+    self._status.reset()
+    self._confidence_ball.set_hidden(True, instant=True)
+    self._confidence_ball._status.reset()
+    self._confidence_ball._confidence_filter.x = 0.0
+    self._hud_renderer.set_wheel_critical_icon(False)
+    self._hud_renderer._status.reset()
+    self._hud_renderer._wheel_critical_filter.x = 0.0
+    self._hud_renderer._wheel_angle_filter.x = 0.0
+    self._hud_renderer._torque_bar._status.reset()
+    self._hud_renderer._torque_bar._torque_filter.x = 0.0
+    self._hud_renderer._torque_bar._torque_line_alpha_filter.x = 0.0
+    self._long_indicator._status.reset()
+    self._long_indicator._alpha_filter.x[:] = 0.0
+    for filt in self._long_indicator._lit_filters:
+      filt.x = 0.0
+    self._driver_state_renderer.set_warning(False)
+    self._driver_state_renderer._fade_filter.x = 0.0
+    self._driver_state_renderer._color_fade_filter.x = 1.0
+    self._driver_state_renderer._warning_filter.x = 0.0
+
+  def _is_system_armed(self) -> bool:
+    if not ui_state.started:
+      return False
+    if ui_state.status != UIStatus.DISENGAGED:
+      return True
+    sm = ui_state.sm
+    if ui_state.received_since_started("selfdriveState") and sm["selfdriveState"].enabled:
+      return True
+    if ui_state.received_since_started("selfdriveStateSP") and sm["selfdriveStateSP"].mads.enabled:
+      return True
+    if ui_state.received_since_started("carState") and sm["carState"].cruiseState.available:
+      return True
+    return False
 
   def is_swiping_left(self) -> bool:
     """Check if currently swiping left (for scroller to disable)."""
@@ -226,13 +268,11 @@ class AugmentedRoadView(CameraView):
       super()._handle_mouse_release(mouse_pos)
 
   def _render(self, rect: rl.Rectangle):
-    # Offroad shows the side panel in its disengaged state with text in the camera area
+    # Offroad hides the side panel and renders status text across the full screen
     if not ui_state.started:
+      self._reset_unarmed_ui_state()
       rl.draw_rectangle_rec(self.rect, rl.BLACK)
-      self._render_offroad_text(rl.Rectangle(self.rect.x + SIDE_PANEL_WIDTH, self.rect.y, self.rect.width - SIDE_PANEL_WIDTH, self.rect.height))
-      self._hud_renderer.set_wheel_critical_icon(False)
-      self._driver_state_renderer.set_warning(False)
-      self._render_left_panel(False)
+      self._render_offroad_text(self.rect)
       return
 
     self._switch_stream_if_needed(ui_state.sm)
@@ -242,56 +282,78 @@ class AugmentedRoadView(CameraView):
 
     alert_to_render, not_animating_out = self._alert_renderer.will_render()
     show_navigation = ui_state.navigation_enabled and ui_state.nav_destination_set and alert_to_render is None
+    armed = self._is_system_armed()
+    panel_progress = float(self._side_panel_filter.update(float(armed)))
+    if panel_progress < 1e-3:
+      panel_progress = 0.0
+      self._side_panel_filter.x = 0.0
+    elif panel_progress > 1.0 - 1e-3:
+      panel_progress = 1.0
+      self._side_panel_filter.x = 1.0
 
-    # Create inner content area with border padding. Without navigation, the black side panel is on the left
-    side_panel = 0 if show_navigation else SIDE_PANEL_WIDTH
+    # Create inner content area with border padding. Without navigation, the black side panel slides in on the left
+    self._show_navigation = show_navigation
+    side_panel = 0 if show_navigation else round(SIDE_PANEL_WIDTH * panel_progress)
+    self._side_panel = side_panel
     self._content_rect = rl.Rectangle(
       self.rect.x + side_panel,
       self.rect.y,
-      self.rect.width - (PANEL_WIDTH if show_navigation else SIDE_PANEL_WIDTH),
+      self.rect.width - (PANEL_WIDTH if show_navigation else side_panel),
       self.rect.height,
     )
+    if self._content_rect.width <= 0 or self._content_rect.height <= 0:
+      return
 
     # Enable scissor mode to clip all rendering within content rectangle boundaries
-    # This creates a rendering viewport that prevents graphics from drawing outside the border
-    rl.begin_scissor_mode(
-      int(self._content_rect.x),
-      int(self._content_rect.y),
-      int(self._content_rect.width),
-      int(self._content_rect.height)
-    )
+    # Clamp origin/size non-negative so horizontal Scroller overscroll stays safe
+    scissor_x = max(0, int(self._content_rect.x))
+    scissor_y = max(0, int(self._content_rect.y))
+    scissor_w = int(self._content_rect.x + self._content_rect.width) - scissor_x
+    scissor_h = int(self._content_rect.y + self._content_rect.height) - scissor_y
+    if scissor_w > 0 and scissor_h > 0:
+      rl.begin_scissor_mode(scissor_x, scissor_y, scissor_w, scissor_h)
+      try:
+        # Render the base camera view
+        super()._render(self._content_rect)
 
-    # Render the base camera view
-    super()._render(self._content_rect)
+        # Draw all UI overlays
+        self._model_renderer.render(self._content_rect)
 
-    # Draw all UI overlays
-    self._model_renderer.render(self._content_rect)
+        # Fade out bottom of overlays; pre-scaled texture blits 1:1 centered inside the active scissor
+        if self._content_rect.width <= self._fade_texture.width and self._content_rect.height == self._fade_texture.height:
+          fade_x = round(self._content_rect.x + (self._content_rect.width - self._fade_texture.width) / 2)
+          rl.draw_texture_ex(self._fade_texture, rl.Vector2(fade_x, self._content_rect.y), 0.0, 1.0, rl.WHITE)
+        else:
+          rl.draw_texture_pro(
+            self._fade_texture,
+            rl.Rectangle(0, 0, self._fade_texture.width, self._fade_texture.height),
+            self._content_rect,
+            rl.Vector2(0, 0),
+            0.0,
+            rl.WHITE,
+          )
 
-    # Fade out bottom of overlays for looks
-    rl.draw_texture_ex(self._fade_texture, rl.Vector2(self._content_rect.x, self._content_rect.y), 0.0, 1.0, rl.WHITE)
+        self._hud_renderer.set_can_draw_top_icons(alert_to_render is None)
+        # critical alerts show a warning icon where the torque bar is
+        self._hud_renderer.set_torque_bar_hidden(alert_to_render is not None and alert_to_render.status == log.SelfdriveState.AlertStatus.critical)
+        showing = alert_to_render is not None and not not_animating_out
+        event = alert_to_render.alert_type.split('/')[0] if showing else ''
+        warning = showing and event not in UNCOLORED_ALERTS and (alert_to_render.status != log.SelfdriveState.AlertStatus.normal or
+                                                                 alert_to_render.visual_alert == VisualAlert.steerRequired)
+        self._hud_renderer.set_wheel_critical_icon(warning and event not in DM_ALERTS)
+        self._driver_state_renderer.set_warning(warning and event in DM_ALERTS and (ui_state.status != UIStatus.DISENGAGED or ui_state.always_on_dm))
+        self._alert_renderer.render(self._content_rect)
+        self._hud_renderer.render(self._content_rect)
 
-    self._hud_renderer.set_can_draw_top_icons(alert_to_render is None)
-    # critical alerts show a warning icon where the torque bar is
-    self._hud_renderer.set_torque_bar_hidden(alert_to_render is not None and alert_to_render.status == log.SelfdriveState.AlertStatus.critical)
-    showing = alert_to_render is not None and not not_animating_out
-    event = alert_to_render.alert_type.split('/')[0] if showing else ''
-    warning = showing and event not in UNCOLORED_ALERTS and (alert_to_render.status != log.SelfdriveState.AlertStatus.normal or
-                                                             alert_to_render.visual_alert == VisualAlert.steerRequired)
-    self._hud_renderer.set_wheel_critical_icon(warning and event not in DM_ALERTS)
-    self._driver_state_renderer.set_warning(warning and event in DM_ALERTS and (ui_state.status != UIStatus.DISENGAGED or ui_state.always_on_dm))
-    self._alert_renderer.render(self._content_rect)
-    self._hud_renderer.render(self._content_rect)
+        self._confidence_ball.set_hidden((not armed) or show_navigation or (alert_to_render is not None and not not_animating_out))
+        self._confidence_ball.render(self._content_rect)
 
-    self._confidence_ball.set_hidden(show_navigation or (alert_to_render is not None and not not_animating_out))
-    self._confidence_ball.render(self._content_rect)
+        # Draw fake rounded border
+        rl.draw_rectangle_rounded_lines_ex(self._content_rect, 0.2 * 1.02, 10, 50, rl.BLACK)
+      finally:
+        rl.end_scissor_mode()
 
-    # Draw fake rounded border
-    rl.draw_rectangle_rounded_lines_ex(self._content_rect, 0.2 * 1.02, 10, 50, rl.BLACK)
-
-    # End clipping region
-    rl.end_scissor_mode()
-
-    self._render_left_panel(show_navigation)
+    self._render_left_panel(show_navigation, panel_progress)
 
     # Custom UI extension point - add custom overlays here
     # Use self._content_rect for positioning within camera bounds
@@ -312,25 +374,58 @@ class AugmentedRoadView(CameraView):
     self._offroad_label.render(rl.Rectangle(rect.x, y, rect.width, label_h))
     self._offroad_sublabel.render(rl.Rectangle(rect.x, y + label_h + gap, rect.width, sub_h))
 
-  def _render_left_panel(self, show_navigation: bool):
-    # DMoji, longitudinal indicator, and steering wheel are centered in the black side panel on the left,
+  def _render_left_panel(self, show_navigation: bool, panel_progress: float = 1.0):
+    # DMoji, longitudinal indicator, and steering wheel slide in/out inside the black side panel on the left,
     # or in a column along the left edge of the camera when navigation takes the side panel
-    left_rect = rl.Rectangle(self._rect.x, self._rect.y, SIDE_PANEL_WIDTH, self._rect.height)
-    if show_navigation:
-      left_rect = rl.Rectangle(self._content_rect.x, self._content_rect.y, LEFT_COLUMN_WIDTH, self._content_rect.height)
+    panel_width = LEFT_COLUMN_WIDTH if show_navigation else SIDE_PANEL_WIDTH
+    visible_width = round(panel_width * panel_progress)
+    if visible_width <= 0:
+      # Keep StatusFade and alert filters stepping while hidden so re-arming never flashes stale colors
+      self._status.weight(UIStatus.DISENGAGED)
+      self._hud_renderer._status.weight(UIStatus.DISENGAGED)
+      self._long_indicator._status.weight(UIStatus.DISENGAGED)
+      self._hud_renderer._wheel_critical_filter.update(0.0)
+      self._driver_state_renderer._warning_filter.update(self._driver_state_renderer._warning)
+      self._driver_state_renderer._color_fade_filter.update(
+        0.0 if self._driver_state_renderer._awareness_unfull or self._driver_state_renderer._warning else 1.0
+      )
+      return
 
-    # Grey out DMoji when disengaged unless AlwaysOnDM is enabled. In the side panel nothing overlaps it, otherwise it hides under the set speed
-    self._driver_state_renderer.set_should_draw(not show_navigation or not self._hud_renderer.drawing_top_icons())
-    self._driver_state_renderer.set_dimmed(1.0 if not ui_state.started else 0.0 if ui_state.always_on_dm else self._status.weight(UIStatus.DISENGAGED))
-    self._driver_state_renderer.set_show_under_alerts(not show_navigation)
-    # the 52px cone is centered 36px from the top left
-    dm_size = self._driver_state_renderer.rect.width
-    self._driver_state_renderer.set_position(left_rect.x + (left_rect.width - dm_size) / 2, left_rect.y + 36 - dm_size / 2)
-    self._driver_state_renderer.render()
-    self._long_indicator.set_should_draw(not show_navigation or not self._hud_renderer.drawing_top_icons())
-    self._long_indicator.set_has_lead(ui_state.started and self._model_renderer.has_lead)
-    self._long_indicator.render(left_rect)
-    self._hud_renderer.render_steering_wheel(left_rect)
+    origin_x = self._content_rect.x if show_navigation else self._rect.x
+    origin_y = self._content_rect.y if show_navigation else self._rect.y
+    height = self._content_rect.height if show_navigation else self._rect.height
+    panel_clip = rl.Rectangle(origin_x, origin_y, visible_width, height)
+    left_rect = rl.Rectangle(origin_x + visible_width - panel_width, origin_y, panel_width, height)
+    clipping = visible_width < panel_width
+
+    scissor_x = max(0, int(panel_clip.x))
+    scissor_y = max(0, int(panel_clip.y))
+    scissor_w = int(panel_clip.x + panel_clip.width) - scissor_x
+    scissor_h = int(panel_clip.y + panel_clip.height) - scissor_y
+    if scissor_w <= 0 or scissor_h <= 0:
+      return
+
+    if clipping:
+      rl.begin_scissor_mode(scissor_x, scissor_y, scissor_w, scissor_h)
+    try:
+      if not show_navigation:
+        rl.draw_rectangle_rec(panel_clip, rl.BLACK)
+
+      # Grey out DMoji when disengaged unless AlwaysOnDM is enabled. In the side panel nothing overlaps it, otherwise it hides under the set speed
+      self._driver_state_renderer.set_should_draw(not show_navigation or not self._hud_renderer.drawing_top_icons())
+      self._driver_state_renderer.set_dimmed(1.0 if not ui_state.started else 0.0 if ui_state.always_on_dm else self._status.weight(UIStatus.DISENGAGED))
+      self._driver_state_renderer.set_show_under_alerts(not show_navigation)
+      # the 52px cone is centered 36px from the top left
+      dm_size = self._driver_state_renderer.rect.width
+      self._driver_state_renderer.set_position(left_rect.x + (left_rect.width - dm_size) / 2, left_rect.y + 36 - dm_size / 2)
+      self._driver_state_renderer.render()
+      self._long_indicator.set_should_draw(not show_navigation or not self._hud_renderer.drawing_top_icons())
+      self._long_indicator.set_has_lead(ui_state.started and self._model_renderer.has_lead)
+      self._long_indicator.render(left_rect)
+      self._hud_renderer.render_steering_wheel(left_rect)
+    finally:
+      if clipping:
+        rl.end_scissor_mode()
 
   def close(self):
     self._navigation.close()
@@ -382,6 +477,8 @@ class AugmentedRoadView(CameraView):
       int(self._content_rect.height),
       self.stream_type,
       round(ui_state.sm['carState'].vEgo, 1),
+      self._show_navigation,
+      self._side_panel,
     )
 
     if cache_key == self._matrix_cache_key and self._cached_matrix is not None:
@@ -405,24 +502,34 @@ class AugmentedRoadView(CameraView):
     # Calculate center points and dimensions
     w, h = self._content_rect.width, self._content_rect.height
     cx, cy = intrinsic[0, 2], intrinsic[1, 2]
+    total_w = self.rect.width if self.rect.width > 0 else (w + self._side_panel)
+    center_shift_x = 0.0 if self._show_navigation else (SIDE_PANEL_WIDTH - (total_w - w)) / 2.0
 
-    # Ensure zoom views the whole area
-    zoom = max(zoom, w / (2 * cx), h / (2 * cy))
+    # Ensure zoom views the whole area (including full-width uncrop when sidebar hides)
+    min_zoom_w = w if self._show_navigation else (total_w + SIDE_PANEL_WIDTH)
+    zoom = max(zoom, min_zoom_w / (2 * cx), h / (2 * cy))
 
     # Calculate max allowed offsets with margins
     margin = 5
-    max_x_offset = max(0.0, cx * zoom - w / 2 - margin)
+    if self._show_navigation:
+      min_x_offset = -max(0.0, cx * zoom - w / 2 - margin)
+      max_x_offset = max(0.0, cx * zoom - w / 2 - margin)
+    else:
+      min_x_offset = -max(0.0, cx * zoom - (total_w + SIDE_PANEL_WIDTH) / 2 - margin)
+      max_x_offset = max(0.0, cx * zoom - (total_w - SIDE_PANEL_WIDTH) / 2 - margin)
     max_y_offset = max(0.0, cy * zoom - h / 2 - margin)
 
     # Calculate and clamp offsets to prevent out-of-bounds issues
     try:
       if abs(kep[2]) > 1e-6:
-        x_offset = np.clip((kep[0] / kep[2] - cx) * zoom, -max_x_offset, max_x_offset)
-        y_offset = np.clip((kep[1] / kep[2] - cy) * zoom + CAM_Y_OFFSET, -max_y_offset, max_y_offset)
+        raw_x_offset = float(np.clip((kep[0] / kep[2] - cx) * zoom, min_x_offset, max_x_offset))
+        y_offset = float(np.clip((kep[1] / kep[2] - cy) * zoom + CAM_Y_OFFSET, -max_y_offset, max_y_offset))
       else:
-        x_offset, y_offset = 0, 0
+        raw_x_offset, y_offset = 0.0, 0.0
     except (ZeroDivisionError, OverflowError):
-      x_offset, y_offset = 0, 0
+      raw_x_offset, y_offset = 0.0, 0.0
+
+    x_offset = raw_x_offset - center_shift_x
 
     # Cache the computed transformation matrix to avoid recalculations
     self._matrix_cache_key = cache_key

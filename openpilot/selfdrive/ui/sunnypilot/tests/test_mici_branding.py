@@ -84,6 +84,12 @@ class TestMiciBranding(OpenpilotTestCase):
 
   def test_mici_offroad_boot_labels_respect_sunnypilot_branding(self):
     view = object.__new__(AugmentedRoadView)
+    view._navigation = mock.Mock()
+    view.frame = None
+    view.available_streams = set()
+    view.client = None
+    view._target_client = None
+    view._clients = {}
     view._offroad_label = UnifiedLabel("start the car", 46, FontWeight.DISPLAY)
     view._offroad_sublabel = UnifiedLabel("", 40, FontWeight.ROMAN)
 

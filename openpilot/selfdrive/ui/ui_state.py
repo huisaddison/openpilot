@@ -140,7 +140,9 @@ class UIState(UIStateSP):
 
   @property
   def engaged(self) -> bool:
-    return self.started and (self.sm["selfdriveState"].enabled or self.sm["selfdriveStateSP"].mads.enabled)
+    ss_enabled = self.received_since_started("selfdriveState") and self.sm["selfdriveState"].enabled
+    mads_enabled = self.received_since_started("selfdriveStateSP") and self.sm["selfdriveStateSP"].mads.enabled
+    return self.started and (ss_enabled or mads_enabled)
 
   def is_onroad(self) -> bool:
     return self.started
@@ -211,7 +213,9 @@ class UIState(UIStateSP):
       else:
         self.status = UIStatus.ENGAGED if ss.enabled else UIStatus.DISENGAGED
 
-      self.status = UIStatus(UIStateSP.update_status(ss, self.sm["selfdriveStateSP"], self.sm["onroadEvents"]))
+      if self.received_since_started("selfdriveStateSP"):
+        onroad_events = self.sm["onroadEvents"] if self.received_since_started("onroadEvents") else []
+        self.status = UIStatus(UIStateSP.update_status(ss, self.sm["selfdriveStateSP"], onroad_events))
 
     # Check for engagement state changes
     if self.engaged != self._engaged_prev:

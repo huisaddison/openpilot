@@ -39,8 +39,11 @@ class ConfidenceBall(Widget, ConfidenceBallSP):
     self._status = StatusFade(0.1)
     self._hidden = False
 
-  def set_hidden(self, hidden: bool):
+  def set_hidden(self, hidden: bool, instant: bool = False):
     self._hidden = hidden
+    if instant:
+      self._alpha_filter.x = 0.0 if hidden else 1.0
+      self._alpha_filter.initialized = True
 
   def _update_state(self):
     # rests at the bottom while disengaged
@@ -54,6 +57,8 @@ class ConfidenceBall(Widget, ConfidenceBallSP):
   def _render(self, _):
     alpha = self._alpha_filter.update(0.0 if self._hidden else 1.0)
     if alpha < 1e-2:
+      # Keep StatusFade stepping while hidden so color decays cleanly after disarming
+      self._status.weight(UIStatus.DISENGAGED)
       return
 
     # drawn over the right edge of the camera view
