@@ -9,7 +9,6 @@ from openpilot.cereal import log, custom
 
 from opendbc.car import structs
 from opendbc.car.hyundai.values import HyundaiFlags
-from openpilot.common.params import Params
 from openpilot.selfdrive.selfdrived.events import ET
 from openpilot.sunnypilot.mads.helpers import MadsSteeringModeOnBrake, read_steering_mode_param, MADS_NO_ACC_MAIN_BUTTON
 from openpilot.sunnypilot.mads.state import StateMachine, GEARS_ALLOW_PAUSED_SILENT
@@ -42,7 +41,7 @@ class ModularAssistiveDrivingSystem:
     self.state_machine = StateMachine(self)
     self.events = self.selfdrive.events
     self.events_sp = self.selfdrive.events_sp
-    self.disengage_on_accelerator = Params().get_bool("DisengageOnAccelerator")
+    self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
     if self.CP.brand == "hyundai":
       if self.CP.flags & (HyundaiFlags.HAS_LDA_BUTTON | HyundaiFlags.CANFD):
         self.allow_always = True
@@ -63,16 +62,19 @@ class ModularAssistiveDrivingSystem:
 
   def pedal_pressed_non_gas_pressed(self, CS: structs.CarState) -> bool:
     # ignore `pedalPressed` events caused by gas presses
-    if self.events.has(EventName.pedalPressed) and not (CS.gasPressed and not self.selfdrive.CS_prev.gasPressed and self.disengage_on_accelerator):
+    disengage_on_accel = getattr(self.selfdrive, 'disengage_on_accelerator', self.disengage_on_accelerator)
+    if self.events.has(EventName.pedalPressed) and not (CS.gasPressed and not self.selfdrive.CS_prev.gasPressed and disengage_on_accel):
       return True
 
     return False
 
-  def should_silent_lkas_enable(self, CS: structs.CarState) -> bool:
+  def should_silent_lkas_enable(self, CS: structs.CarState, pedal_pressed: bool | None = None) -> bool:
     if not CS.cruiseState.available and not self.no_main_cruise and not self.allow_always:
       return False
 
-    if self.steering_mode_on_brake == MadsSteeringModeOnBrake.PAUSE and (CS.brakePressed or CS.regenBraking or self.pedal_pressed_non_gas_pressed(CS)):
+    if pedal_pressed is None:
+      pedal_pressed = self.pedal_pressed_non_gas_pressed(CS)
+    if self.steering_mode_on_brake == MadsSteeringModeOnBrake.PAUSE and (CS.brakePressed or CS.regenBraking or pedal_pressed):
       return False
 
     if self.events_sp.contains_in_list(GEARS_ALLOW_PAUSED_SILENT) or self.state_machine.check_contains(ET.NO_ENTRY):
@@ -81,17 +83,12 @@ class ModularAssistiveDrivingSystem:
     return True
 
   def block_unified_engagement_mode(self) -> bool:
-    # UEM disabled
-    if not self.unified_engagement_mode:
+    """Strip pcmEnable/buttonEnable unless selfdrive.enabled just rose and either
+    UEM is active or MADS is already enabled (preserving the promotion engage chime)."""
+    if not self.selfdrive.enabled or self.selfdrive.enabled_prev:
       return True
 
-    if not self.selfdrive.enabled:
-      return True
-
-    if self.enabled:
-      return True
-
-    if self.selfdrive.enabled and self.selfdrive.enabled_prev:
+    if not self.unified_engagement_mode and not self.enabled:
       return True
 
     return False
@@ -126,7 +123,7 @@ class ModularAssistiveDrivingSystem:
              if ps.safetyModel not in IGNORED_SAFETY_MODES):
       self.lateral_mismatch_counter += 1
 
-  def update_events(self, CS: structs.CarState):
+  def update_events(self, CS: structs.CarState) -> bool:
     if not self.selfdrive.enabled and not self.selfdrive.enabled_prev and self.enabled:
       if CS.standstill:
         if self.events.has(EventName.doorOpen):
@@ -214,22 +211,29 @@ class ModularAssistiveDrivingSystem:
             self.events_sp.remove(EventNameSP.lkasEnable)
             self.events_sp.add(EventNameSP.pedalPressedAlertOnly)
 
-    if self.should_silent_lkas_enable(CS):
-      if self.state_machine.state == State.paused:
-        self.events_sp.add(EventNameSP.silentLkasEnable)
-
     if self.lateral_mismatch_counter >= 200:
       self.events_sp.add(EventNameSP.controlsMismatchLateral)
 
-    self.events.remove(EventName.pcmDisable)
-    self.events.remove(EventName.buttonCancel)
-    self.events.remove(EventName.pedalPressed)
-    self.events.remove(EventName.wrongCruiseMode)
+    pedal_pressed = self.pedal_pressed_non_gas_pressed(CS)
+    for ev in (EventName.pcmDisable, EventName.buttonCancel, EventName.pedalPressed):
+      while self.events.has(ev):
+        self.events.remove(ev)
+
+    can_unpause = self.should_silent_lkas_enable(CS, pedal_pressed=pedal_pressed)
+    while self.events.has(EventName.wrongCruiseMode):
+      self.events.remove(EventName.wrongCruiseMode)
+
+    selfdrive_active = bool(self.selfdrive.enabled) and getattr(self.selfdrive, 'active', False) is True
+    if can_unpause and self.state_machine.state == State.paused and not self.state_machine.check_contains(ET.ENABLE) and not selfdrive_active:
+      self.events_sp.add(EventNameSP.silentLkasEnable)
 
     if self.events_sp.has(EventNameSP.silentLkasDisable) and (
       self.state_machine.has_non_silent_user_disable() or self.state_machine.check_contains(ET.IMMEDIATE_DISABLE)
     ):
-      self.events_sp.remove(EventNameSP.silentLkasDisable)
+      while self.events_sp.has(EventNameSP.silentLkasDisable):
+        self.events_sp.remove(EventNameSP.silentLkasDisable)
+
+    return can_unpause
 
   def update(self, CS: structs.CarState):
     if not self.enabled_toggle:
@@ -237,10 +241,10 @@ class ModularAssistiveDrivingSystem:
 
     self.data_sample()
 
-    self.update_events(CS)
+    can_unpause = self.update_events(CS)
 
     if not self.CP.passive and self.selfdrive.initialized:
-      self.enabled, self.active = self.state_machine.update()
+      self.enabled, self.active = self.state_machine.update(can_unpause=can_unpause)
 
     # Copy of previous SelfdriveD states for MADS events handling
     self.selfdrive.enabled_prev = self.selfdrive.enabled

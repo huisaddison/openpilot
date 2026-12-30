@@ -60,6 +60,7 @@ def make_mads(mocker, steering_mode):
   sd.events_sp = EventsSP()
   sd.enabled = False
   sd.enabled_prev = False
+  sd.disengage_on_accelerator = True
   sd.initialized = True
   sd.CS_prev = make_car_state()
   sd.sm = {'pandaStates': [make_panda_state(mocker)]}

@@ -212,6 +212,56 @@ class TestMADSStateMachine(OpenpilotTestCase):
         assert self.state_machine.state == state
         self.clear_events()
 
+  def test_paused_can_unpause_and_preenabled_warning(self):
+    # can_unpause=False keeps State.paused paused even when ET.ENABLE is present.
+    self.state_machine.state = State.paused
+    self.events.add(EventName.pcmEnable)
+    self.mads.selfdrive.enabled = False
+    self.mads.selfdrive.active = False
+    self.mads.unified_engagement_mode = True
+    assert self.state_machine.update(can_unpause=False) == (True, False)
+    assert self.state_machine.state == State.paused
+
+    # ET.ENABLE + ET.NO_ENTRY still surfaces ET.NO_ENTRY when can_unpause=False.
+    self.clear_events()
+    self.events.add(EventName.pcmEnable)
+    self.events.add(EventName.selfdriveInitializing)
+    assert self.state_machine.update(can_unpause=False) == (True, False)
+    assert self.state_machine.state == State.paused
+    assert ET.NO_ENTRY in self.mads.selfdrive.state_machine.current_alert_types
+
+    # USER_DISABLE and IMMEDIATE_DISABLE override State.paused regardless of can_unpause.
+    for disable_ev in (EventNameSP.lkasDisable, make_event([ET.IMMEDIATE_DISABLE])):
+      self.clear_events()
+      self.state_machine.state = State.paused
+      self.events_sp.add(disable_ev)
+      self.state_machine.update(can_unpause=False)
+      assert self.state_machine.state == State.disabled
+
+    # can_unpause=True unpauses on ET.ENABLE.
+    self.clear_events()
+    self.state_machine.state = State.paused
+    self.events.add(EventName.pcmEnable)
+    assert self.state_machine.update(can_unpause=True) == (True, True)
+    assert self.state_machine.state == State.enabled
+
+    # selfdrive.active is True unpauses State.paused under UEM even when can_unpause=False.
+    self.clear_events()
+    self.state_machine.state = State.paused
+    self.mads.selfdrive.enabled = True
+    self.mads.selfdrive.active = True
+    self.mads.unified_engagement_mode = True
+    assert self.state_machine.update(can_unpause=False) == (True, True)
+    assert self.state_machine.state == State.enabled
+
+    # ET.WARNING must still be appended while MADS is active during preEnabled (sd.enabled=True, sd.active=False).
+    self.clear_events()
+    self.state_machine.state = State.enabled
+    self.mads.selfdrive.enabled = True
+    self.mads.selfdrive.active = False
+    assert self.state_machine.update(can_unpause=True) == (True, True)
+    assert ET.WARNING in self.mads.selfdrive.state_machine.current_alert_types
+
 
 def _make_cs(
   cruise_available=True,
@@ -227,6 +277,8 @@ def _make_cs(
   door_open=False,
   seatbelt_unlatched=False,
   parking_brake=False,
+  button_enable=False,
+  steering_pressed=False,
   button_events=(),
 ):
   cs = structs.CarState()
@@ -243,6 +295,8 @@ def _make_cs(
   cs.doorOpen = door_open
   cs.seatbeltUnlatched = seatbelt_unlatched
   cs.parkingBrake = parking_brake
+  cs.buttonEnable = button_enable
+  cs.steeringPressed = steering_pressed
   cs.buttonEvents = list(button_events)
   return cs
 
@@ -299,8 +353,10 @@ class TestMADSDualContextStateMachine(OpenpilotTestCase):
 
     self.car_events = CarEvents(self.CP)
     self.mads = ModularAssistiveDrivingSystem(self.sd)
+    self.am = AlertManager()
+    self.frame = 0
 
-  def _step(self, cs):
+  def _step(self, cs, extra_events=()):
     self.sd.events.clear()
     self.sd.events_sp.clear()
 
@@ -311,13 +367,18 @@ class TestMADSDualContextStateMachine(OpenpilotTestCase):
        (cs.brakePressed and (not self.sd.CS_prev.brakePressed or not cs.standstill)) or \
        (cs.regenBraking and (not self.sd.CS_prev.regenBraking or not cs.standstill)):
       self.sd.events.add(EventName.pedalPressed)
+    for ev in extra_events:
+      self.sd.events.add(ev)
 
     self.sd.enabled, self.sd.active = self.sd.state_machine.update(self.sd.events)
     self.mads.update(cs)
+    self.frame += 1
+    self._process_alerts(self.am, self.frame, cs)
     self.sd.CS_prev = cs
 
-    # Invariant: no illegal LON_ONLY state (longitudinal enabled without MADS lateral enabled).
+    # Invariant: no illegal LON_ONLY state (longitudinal enabled/active without MADS lateral enabled/active).
     assert not (self.sd.enabled and not self.mads.enabled)
+    assert not (self.sd.active and not self.mads.active)
     return self._context(cs)
 
   def _context(self, cs):
@@ -353,9 +414,14 @@ class TestMADSDualContextStateMachine(OpenpilotTestCase):
 
   def _enter_lon_and_lat_from_lat_only(self):
     self._enter_lat_only()
+    # Advance > 20 frames (0.2 s) so lkasEnable/enable EngagementAlert expires before promotion.
+    for _ in range(25):
+      assert self._step(_make_cs(cruise_available=True, cruise_enabled=False)) == "LAT_ONLY"
+    assert self.am.current_alert.audible_alert == AudibleAlert.none
     assert self._step(_make_cs(cruise_available=True, cruise_enabled=True)) == "LON_AND_LAT"
-    # pcmEnable must be stripped after selfdrive state machine updates to prevent a duplicate chime.
-    assert not self.sd.events.has(EventName.pcmEnable)
+    assert self.sd.events.events.count(EventName.pcmEnable) == 1
+    assert self.am.current_alert.alert_type == "pcmEnable/enable"
+    assert self.am.current_alert.audible_alert == AudibleAlert.engage
     assert self.sd.enabled and self.mads.enabled and self.mads.active
 
   def test_off_to_armed_ignores_main_cruise_toggle(self):
@@ -411,8 +477,12 @@ class TestMADSDualContextStateMachine(OpenpilotTestCase):
     assert ctx == "LAT_ONLY"
     assert self.mads.enabled and self.mads.active
 
-  def test_lat_only_promotes_to_lon_and_lat_without_duplicate_chime(self):
+  def test_lat_only_promotes_to_lon_and_lat_with_engage_chime(self):
     self._enter_lon_and_lat_from_lat_only()
+    for _ in range(25):
+      assert self._step(_make_cs(cruise_available=True, cruise_enabled=True)) == "LON_AND_LAT"
+      assert not self.sd.events.has(EventName.pcmEnable)
+    assert self.am.current_alert.audible_alert == AudibleAlert.none
 
   def test_lon_and_lat_ignores_lta(self):
     self._enter_lon_and_lat_from_armed()
@@ -679,4 +749,227 @@ class TestMADSDualContextStateMachine(OpenpilotTestCase):
     dup_cs = _make_cs(cruise_available=True, cruise_enabled=False, button_events=[_btn(ButtonType.lkas, True), _btn(ButtonType.lkas, True)])
     assert self._step(dup_cs) == "LAT_ONLY"
     assert self.sd.events_sp.events.count(EventNameSP.lkasEnable) == 1
+
+  def test_button_enable_promotion_and_cruising_strip(self):
+    self.CP.pcmCruise = False
+    self.car_events = CarEvents(self.CP)
+    self._enter_lat_only()
+    for _ in range(25):
+      assert self._step(_make_cs(cruise_available=True, cruise_enabled=False)) == "LAT_ONLY"
+    assert self.am.current_alert.audible_alert == AudibleAlert.none
+
+    assert self._step(_make_cs(cruise_available=True, cruise_enabled=False, button_enable=True)) == "LON_AND_LAT"
+    assert self.sd.events.events.count(EventName.buttonEnable) == 1
+    assert self.am.current_alert.alert_type == "buttonEnable/enable"
+    assert self.am.current_alert.audible_alert == AudibleAlert.engage
+
+    # Subsequent frames while cruising must strip buttonEnable.
+    assert self._step(_make_cs(cruise_available=True, cruise_enabled=False, button_enable=True)) == "LON_AND_LAT"
+    assert not self.sd.events.has(EventName.buttonEnable)
+
+  def test_rapid_armed_to_lat_only_to_lon_and_lat_overtakes_lkas_enable(self):
+    self._enter_lat_only()
+    assert self.am.current_alert.alert_type == "lkasEnable/enable"
+    assert self.am.current_alert.audible_alert == AudibleAlert.engage
+    for _ in range(2):
+      assert self._step(_make_cs(cruise_available=True, cruise_enabled=False)) == "LAT_ONLY"
+    assert self._step(_make_cs(cruise_available=True, cruise_enabled=True)) == "LON_AND_LAT"
+    assert self.am.current_alert.alert_type == "pcmEnable/enable"
+    assert self.am.current_alert.audible_alert == AudibleAlert.engage
+
+  def test_same_frame_paused_to_lon_and_lat_with_primed_alert_manager(self):
+    self._enter_lat_only()
+    # Prime silentLkasEnable/enable into AlertManager before pcmEnable/enable has ever been seen.
+    self._step(_make_cs(cruise_available=True, cruise_enabled=False, standstill=True, v_ego=0.0, door_open=True))
+    assert self.mads.state_machine.state == State.paused
+    self._step(_make_cs(cruise_available=True, cruise_enabled=False, standstill=True, v_ego=0.0))
+    assert self.mads.state_machine.state == State.enabled
+    assert "silentLkasEnable/enable" in self.am.alerts
+    assert "pcmEnable/enable" not in self.am.alerts
+
+    for _ in range(25):
+      self._step(_make_cs(cruise_available=True, cruise_enabled=False, standstill=True, v_ego=0.0))
+    assert self.am.current_alert.audible_alert == AudibleAlert.none
+
+    # Re-pause, then clear pause and promote to LON_AND_LAT on the exact same frame.
+    self._step(_make_cs(cruise_available=True, cruise_enabled=False, standstill=True, v_ego=0.0, door_open=True))
+    assert self.mads.state_machine.state == State.paused
+    assert self._step(_make_cs(cruise_available=True, cruise_enabled=True, standstill=True, v_ego=0.0)) == "LON_AND_LAT"
+    assert not self.sd.events_sp.has(EventNameSP.silentLkasEnable)
+    assert self.mads.state_machine.state == State.enabled
+    assert self.am.current_alert.alert_type == "pcmEnable/enable"
+    assert self.am.current_alert.audible_alert == AudibleAlert.engage
+
+  def test_pause_mode_preenable_standstill_and_brake_release(self):
+    for origin in ("lat_only", "armed"):
+      for with_no_entry_on_release in (False, True):
+        with self.subTest(origin=origin, with_no_entry_on_release=with_no_entry_on_release):
+          self._reset()
+          self.CP.pcmCruise = False
+          self.car_events = CarEvents(self.CP)
+          self.mads.steering_mode_on_brake = MadsSteeringModeOnBrake.PAUSE
+          if origin == "lat_only":
+            self._enter_lat_only(brake_pressed=False, standstill=True, v_ego=0.0)
+            self._step(_make_cs(cruise_available=True, cruise_enabled=False, brake_pressed=True, standstill=True, v_ego=0.0))
+            assert self.mads.state_machine.state == State.paused
+            for _ in range(25):
+              self._step(_make_cs(cruise_available=True, cruise_enabled=False, brake_pressed=True, standstill=True, v_ego=0.0))
+          else:
+            self._enter_armed()
+            self._step(_make_cs(cruise_available=True, cruise_enabled=False, brake_pressed=True, standstill=True, v_ego=0.0))
+            for _ in range(25):
+              self._step(_make_cs(cruise_available=True, cruise_enabled=False, brake_pressed=True, standstill=True, v_ego=0.0))
+
+          assert self.am.current_alert.audible_alert == AudibleAlert.none
+          enable_cs = _make_cs(cruise_available=True, cruise_enabled=False, brake_pressed=True, standstill=True, v_ego=0.0, button_enable=True)
+          assert self._step(enable_cs) == "LON_AND_LAT"
+          assert self.sd.enabled and not self.sd.active
+          assert self.mads.state_machine.state == State.paused
+          assert self.mads.enabled and not self.mads.active
+          assert self.am.current_alert.alert_type == "buttonEnable/enable"
+          assert self.am.current_alert.audible_alert == AudibleAlert.engage
+
+          for _ in range(25):
+            self._step(_make_cs(cruise_available=True, cruise_enabled=False, brake_pressed=True, standstill=True, v_ego=0.0))
+            assert self.mads.state_machine.state == State.paused
+
+          extra = (EventName.selfdriveInitializing,) if with_no_entry_on_release else ()
+          release_cs = _make_cs(cruise_available=True, cruise_enabled=False, brake_pressed=False, standstill=True, v_ego=0.0)
+          assert self._step(release_cs, extra_events=extra) == "LON_AND_LAT"
+          assert self.sd.enabled and self.sd.active
+          assert self.mads.state_machine.state == State.enabled
+          assert self.mads.enabled and self.mads.active
+          assert not self.sd.events_sp.has(EventNameSP.silentLkasEnable)
+          assert self.am.current_alert.audible_alert == AudibleAlert.none
+
+  def test_preenable_soft_disable_does_not_oscillate_and_wrong_cruise_stays_paused(self):
+    # preEnabled (sd.enabled=True, sd.active=False) + ET.SOFT_DISABLE must initialize timer instead of flapping.
+    self.CP.pcmCruise = False
+    self.car_events = CarEvents(self.CP)
+    self.mads.steering_mode_on_brake = MadsSteeringModeOnBrake.REMAIN_ACTIVE
+    self._enter_armed()
+    self._step(_make_cs(cruise_available=True, cruise_enabled=False, brake_pressed=True, standstill=True, v_ego=0.0))
+    enable_cs = _make_cs(cruise_available=True, cruise_enabled=False, brake_pressed=True, standstill=True, v_ego=0.0, button_enable=True)
+    assert self._step(enable_cs) == "LON_AND_LAT"
+    assert self.sd.enabled and not self.sd.active
+    sd_cs = _make_cs(cruise_available=True, cruise_enabled=False, brake_pressed=True, standstill=True, v_ego=0.0, door_open=True)
+    self._step(sd_cs)
+    assert self.mads.state_machine.state == State.softDisabling
+    assert self.sd.state_machine.soft_disable_timer == int(SOFT_DISABLE_TIME / DT_CTRL)
+    assert ET.SOFT_DISABLE in self.sd.state_machine.current_alert_types
+    self._step(sd_cs)
+    assert self.mads.state_machine.state == State.softDisabling
+
+    # wrongCruiseMode ET.NO_ENTRY keeps State.paused paused instead of silently unpausing.
+    self._reset()
+    self._enter_lat_only()
+    self._step(_make_cs(cruise_available=True, cruise_enabled=False, v_ego=0.0, standstill=True, gear_shifter=GearShifter.reverse))
+    assert self.mads.state_machine.state == State.paused
+    self._step(
+      _make_cs(cruise_available=True, cruise_enabled=False, v_ego=0.0, standstill=True, gear_shifter=GearShifter.drive),
+      extra_events=(EventName.wrongCruiseMode,),
+    )
+    assert self.mads.state_machine.state == State.paused
+    assert not self.sd.events.has(EventName.wrongCruiseMode)
+
+  def test_remain_active_rolling_reverse_to_drive_feathering_brake_unpauses(self):
+    self._enter_lat_only()
+    self._step(_make_cs(cruise_available=True, cruise_enabled=False, v_ego=1.0, standstill=False, gear_shifter=GearShifter.reverse))
+    assert self.mads.state_machine.state == State.paused
+    assert self.mads.enabled and not self.mads.active
+
+    # Shifting R -> D while creeping and feathering brake emits pedalPressed (ET.NO_ENTRY) every frame;
+    # stripping pedalPressed before should_silent_lkas_enable lets RAV4 REMAIN_ACTIVE unpause immediately.
+    self._step(_make_cs(cruise_available=True, cruise_enabled=False, v_ego=1.0, standstill=False, gear_shifter=GearShifter.drive, brake_pressed=True))
+    assert self.mads.state_machine.state == State.enabled
+    assert self.mads.enabled and self.mads.active
+
+    # Also verify duplicate same-frame buttonCancel events are completely stripped.
+    self.sd.events.add(EventName.buttonCancel)
+    self.sd.events.add(EventName.buttonCancel)
+    self.mads.update_events(_make_cs(cruise_available=True, cruise_enabled=False, v_ego=1.0, standstill=False))
+    assert not self.sd.events.has(EventName.buttonCancel)
+
+    # Also verify live read of selfdrive.disengage_on_accelerator.
+    self.mads.disengage_on_accelerator = False
+    self.sd.disengage_on_accelerator = True
+    self.sd.CS_prev = _make_cs(cruise_available=True, cruise_enabled=False, gas_pressed=False)
+    self.sd.events.add(EventName.pedalPressed)
+    assert self.mads.pedal_pressed_non_gas_pressed(_make_cs(cruise_available=True, cruise_enabled=False, gas_pressed=True)) is False
+
+  def test_lat_only_overriding_promotes_to_lon_and_lat_without_double_chime(self):
+    self._enter_lat_only()
+    for _ in range(25):
+      assert self._step(_make_cs(cruise_available=True, cruise_enabled=False, steering_pressed=True)) == "LAT_ONLY"
+    assert self.mads.state_machine.state == State.overriding
+    assert self.am.current_alert.audible_alert == AudibleAlert.none
+
+    assert self._step(_make_cs(cruise_available=True, cruise_enabled=True, steering_pressed=True)) == "LON_AND_LAT"
+    assert self.mads.state_machine.state == State.overriding
+    assert self.am.current_alert.alert_type == "pcmEnable/enable"
+    assert self.am.current_alert.audible_alert == AudibleAlert.engage
+
+    for _ in range(25):
+      assert self._step(_make_cs(cruise_available=True, cruise_enabled=True, steering_pressed=True)) == "LON_AND_LAT"
+    assert self.am.current_alert.audible_alert == AudibleAlert.none
+
+    # Releasing steering wheel transitions overriding -> enabled without a second chime.
+    assert self._step(_make_cs(cruise_available=True, cruise_enabled=True, steering_pressed=False)) == "LON_AND_LAT"
+    assert self.mads.state_machine.state == State.enabled
+    assert self.am.current_alert.audible_alert == AudibleAlert.none
+
+  def test_rejected_promotion_no_entry_in_enabled_and_paused(self):
+    # State.enabled (LAT_ONLY) with brake pressed while moving.
+    self._enter_lat_only()
+    for _ in range(25):
+      self._step(_make_cs(cruise_available=True, cruise_enabled=False))
+    assert self._step(_make_cs(cruise_available=True, cruise_enabled=True, brake_pressed=True, standstill=False, v_ego=10.0)) == "LAT_ONLY"
+    assert not self.sd.events.has(EventName.pcmEnable)
+    assert self.mads.state_machine.state == State.enabled
+    assert ET.NO_ENTRY in self.sd.state_machine.current_alert_types
+    assert self.am.current_alert.audible_alert == AudibleAlert.refuse
+
+    # State.paused (doorOpen at standstill) with ET.NO_ENTRY event.
+    self._reset()
+    self._enter_lat_only()
+    self._step(_make_cs(cruise_available=True, cruise_enabled=False, standstill=True, v_ego=0.0, door_open=True))
+    assert self.mads.state_machine.state == State.paused
+    for _ in range(25):
+      self._step(_make_cs(cruise_available=True, cruise_enabled=False, standstill=True, v_ego=0.0, door_open=True))
+    assert self.am.current_alert.audible_alert == AudibleAlert.none
+    assert self._step(
+      _make_cs(cruise_available=True, cruise_enabled=True, standstill=True, v_ego=0.0, door_open=True),
+      extra_events=(EventName.selfdriveInitializing,),
+    ) == "LAT_ONLY"
+    assert not self.sd.events.has(EventName.pcmEnable)
+    assert self.mads.state_machine.state == State.paused
+    assert ET.NO_ENTRY in self.sd.state_machine.current_alert_types
+    assert self.am.current_alert.audible_alert == AudibleAlert.refuse
+
+  def test_unified_engagement_mode_false_matrix(self):
+    self.mads.unified_engagement_mode = False
+    # From ARMED (mads.enabled=False): pcmEnable is stripped and MADS does not auto-engage.
+    self._enter_armed()
+    cs = _make_cs(cruise_available=True, cruise_enabled=True)
+    self.sd.events.clear()
+    self.sd.events_sp.clear()
+    self.sd.events.add_from_msg(self.car_events.update(cs, self.sd.CS_prev, structs.CarControl()).to_msg())
+    self.sd.enabled, self.sd.active = self.sd.state_machine.update(self.sd.events)
+    self.mads.update(cs)
+    self.sd.CS_prev = cs
+    assert not self.sd.events.has(EventName.pcmEnable)
+    assert self.sd.enabled and not self.mads.enabled
+
+    # From LAT_ONLY (mads.enabled=True): pcmEnable is preserved and engage chime plays.
+    self._reset()
+    self.mads.unified_engagement_mode = False
+    self._enter_lat_only()
+    for _ in range(25):
+      assert self._step(_make_cs(cruise_available=True, cruise_enabled=False)) == "LAT_ONLY"
+    assert self.am.current_alert.audible_alert == AudibleAlert.none
+    assert self._step(_make_cs(cruise_available=True, cruise_enabled=True)) == "LON_AND_LAT"
+    assert self.sd.events.events.count(EventName.pcmEnable) == 1
+    assert self.am.current_alert.alert_type == "pcmEnable/enable"
+    assert self.am.current_alert.audible_alert == AudibleAlert.engage
+
 

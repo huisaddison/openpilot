@@ -56,7 +56,7 @@ class StateMachine:
   def check_contains_in_list(self) -> bool:
     return bool(self._events.contains_in_list(GEARS_ALLOW_PAUSED) or self._events_sp.contains_in_list(GEARS_ALLOW_PAUSED_SILENT))
 
-  def update(self):
+  def update(self, can_unpause: bool = True):
     # soft disable timer and current alert types are from the state machine of openpilot
     # decrement the soft disable timer at every step, as it's reset on
     # entrance in SOFT_DISABLING state
@@ -76,11 +76,12 @@ class StateMachine:
         self.append_alert_type(ET.USER_DISABLE)
 
       else:
+        selfdrive_active = bool(self.selfdrive.enabled) and getattr(self.selfdrive, 'active', False) is True
         # ENABLED
         if self.state == State.enabled:
           if self.check_contains(ET.SOFT_DISABLE):
             self.state = State.softDisabling
-            if not self.selfdrive.enabled:
+            if not selfdrive_active:
               self.ss_state_machine.soft_disable_timer = int(SOFT_DISABLE_TIME / DT_CTRL)
               self.append_alert_type(ET.SOFT_DISABLE)
 
@@ -95,18 +96,28 @@ class StateMachine:
             self.state = State.enabled
 
           elif self.ss_state_machine.soft_disable_timer > 0:
-            self.add_current_alert_types(ET.SOFT_DISABLE)
+            if not selfdrive_active:
+              self.append_alert_type(ET.SOFT_DISABLE)
 
           elif self.ss_state_machine.soft_disable_timer <= 0:
-            self.state = State.enabled if bool(self.selfdrive.enabled) else State.disabled
+            self.state = State.enabled if selfdrive_active else State.disabled
 
         # PAUSED
         elif self.state == State.paused:
-          if self.check_contains(ET.ENABLE):
+          if selfdrive_active:
+            if self.check_contains(ET.SOFT_DISABLE):
+              self.state = State.softDisabling
+              if self.ss_state_machine.soft_disable_timer <= 0:
+                self.ss_state_machine.soft_disable_timer = int(SOFT_DISABLE_TIME / DT_CTRL)
+              self.append_alert_type(ET.SOFT_DISABLE)
+            elif self.check_contains(ET.OVERRIDE_LATERAL):
+              self.state = State.overriding
+            else:
+              self.state = State.enabled
+          elif self.check_contains(ET.ENABLE):
             if self.check_contains(ET.NO_ENTRY):
               self.add_current_alert_types(ET.NO_ENTRY)
-
-            else:
+            elif can_unpause:
               if self.check_contains(ET.OVERRIDE_LATERAL):
                 self.state = State.overriding
               else:
@@ -117,7 +128,7 @@ class StateMachine:
         elif self.state == State.overriding:
           if self.check_contains(ET.SOFT_DISABLE):
             self.state = State.softDisabling
-            if not self.selfdrive.enabled:
+            if not selfdrive_active:
               self.ss_state_machine.soft_disable_timer = int(SOFT_DISABLE_TIME / DT_CTRL)
               self.append_alert_type(ET.SOFT_DISABLE)
           elif not self.check_contains(ET.OVERRIDE_LATERAL):
@@ -135,7 +146,9 @@ class StateMachine:
           self.add_current_alert_types(ET.NO_ENTRY)
 
         elif not self.check_contains(ET.IMMEDIATE_DISABLE) and not self.has_non_silent_user_disable():
-          if self.check_contains(ET.OVERRIDE_LATERAL):
+          if not can_unpause and bool(self.selfdrive.enabled) and getattr(self.selfdrive, 'active', False) is False:
+            self.state = State.paused
+          elif self.check_contains(ET.OVERRIDE_LATERAL):
             self.state = State.overriding
           else:
             self.state = State.enabled
@@ -145,6 +158,6 @@ class StateMachine:
     enabled = self.state in ENABLED_STATES
     active = self.state in ACTIVE_STATES
     if active:
-      self.add_current_alert_types(ET.WARNING)
+      self.append_alert_type(ET.WARNING)
 
     return enabled, active
