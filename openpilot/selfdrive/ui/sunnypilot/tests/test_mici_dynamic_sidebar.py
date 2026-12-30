@@ -115,7 +115,7 @@ def _make_view(screen_w: float = 536.0, screen_h: float = 240.0) -> AugmentedRoa
   view._status = StatusFade(0.1)
   view._offroad_label = mock.Mock()
   view._offroad_sublabel = mock.Mock()
-  view._offroad_sublabel.text = "to use sunnypilot"
+  view._offroad_sublabel.text = "to use openpilot"
   view._offroad_label.get_content_height.return_value = 46
   view._offroad_sublabel.get_content_height.return_value = 40
 

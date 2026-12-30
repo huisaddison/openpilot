@@ -10,15 +10,9 @@ import raylib_nb as rl
 
 from openpilot.selfdrive.ui.mici.layouts.home import MiciHomeLayout
 from openpilot.selfdrive.ui.ui_state import ui_state, ChestnutState
-from openpilot.system.ui.lib.application import FontWeight
-from openpilot.system.ui.widgets.label import UnifiedLabel
 
 
 class MiciHomeLayoutSP(MiciHomeLayout):
-  def __init__(self):
-    super().__init__()
-    self._openpilot_label = UnifiedLabel("sunnypilot", font_size=88, font_weight=FontWeight.DISPLAY, max_width=480, wrap_text=False)
-
   def _set_chestnut_visibility(self):
     usb_connected = ui_state.usb_connected
     usb_unknown = ui_state.usb_unknown

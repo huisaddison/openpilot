@@ -195,8 +195,7 @@ class AugmentedRoadView(CameraView):
                                        text_color=rl.Color(255, 255, 255, 255),
                                        alignment=TextAlignment.LEFT,
                                        alignment_vertical=TextAlignmentVertical.TOP)
-    brand = "sunnypilot" if gui_app.sunnypilot_ui() else "openpilot"
-    self._offroad_sublabel = UnifiedLabel(f"to use {brand}", 40, FontWeight.ROMAN,
+    self._offroad_sublabel = UnifiedLabel("to use openpilot", 40, FontWeight.ROMAN,
                                           text_color=rl.Color(255, 255, 255, int(255 * 0.65)),
                                           alignment=TextAlignment.LEFT)
 
@@ -248,19 +247,18 @@ class AugmentedRoadView(CameraView):
     super()._update_state()
 
     # update offroad label
-    brand = "sunnypilot" if gui_app.sunnypilot_ui() else "openpilot"
     if ui_state.panda_type == log.PandaState.PandaType.unknown:
-      self._offroad_label.set_text(f"{brand} starting")
+      self._offroad_label.set_text("openpilot starting")
       self._offroad_label.set_font_size(46)
       self._offroad_sublabel.set_text("system booting")
     elif ui_state.ignition and not ui_state.started:
-      self._offroad_label.set_text(f"{brand} can't start")
+      self._offroad_label.set_text("openpilot can't start")
       self._offroad_label.set_font_size(46)
       self._offroad_sublabel.set_text("check alerts")
     else:
       self._offroad_label.set_text("start the car")
       self._offroad_label.set_font_size(46)
-      self._offroad_sublabel.set_text(f"to use {brand}")
+      self._offroad_sublabel.set_text("to use openpilot")
 
   def _handle_mouse_release(self, mouse_pos: MousePos):
     # Don't trigger click callback if bookmark was triggered
