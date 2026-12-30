@@ -77,6 +77,7 @@ class StateMachine:
 
       else:
         selfdrive_active = bool(self.selfdrive.enabled) and getattr(self.selfdrive, 'active', False) is True
+        selfdrive_pre_enabled = bool(self.selfdrive.enabled) and getattr(self.selfdrive, 'active', False) is False
         # ENABLED
         if self.state == State.enabled:
           if self.check_contains(ET.SOFT_DISABLE):
@@ -100,7 +101,12 @@ class StateMachine:
               self.append_alert_type(ET.SOFT_DISABLE)
 
           elif self.ss_state_machine.soft_disable_timer <= 0:
-            self.state = State.enabled if selfdrive_active else State.disabled
+            if selfdrive_active:
+              self.state = State.enabled
+            elif selfdrive_pre_enabled:
+              self.state = State.paused
+            else:
+              self.state = State.disabled
 
         # PAUSED
         elif self.state == State.paused:

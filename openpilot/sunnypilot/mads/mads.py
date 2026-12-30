@@ -77,7 +77,11 @@ class ModularAssistiveDrivingSystem:
     if self.steering_mode_on_brake == MadsSteeringModeOnBrake.PAUSE and (CS.brakePressed or CS.regenBraking or pedal_pressed):
       return False
 
-    if self.events_sp.contains_in_list(GEARS_ALLOW_PAUSED_SILENT) or self.state_machine.check_contains(ET.NO_ENTRY):
+    if (
+      self.events_sp.contains_in_list(GEARS_ALLOW_PAUSED_SILENT)
+      or self.state_machine.check_contains(ET.NO_ENTRY)
+      or self.state_machine.check_contains(ET.SOFT_DISABLE)
+    ):
       return False
 
     return True
@@ -179,6 +183,7 @@ class ModularAssistiveDrivingSystem:
         self.state_machine.state == State.softDisabling
         and self.selfdrive.state_machine.soft_disable_timer <= 0
         and self.state_machine.check_contains(ET.SOFT_DISABLE)
+        and ET.USER_DISABLE not in getattr(self.selfdrive.state_machine, 'current_alert_types', ())
       )
       if not self.state_machine.check_contains(ET.IMMEDIATE_DISABLE) and not soft_disable_expired:
         self.add_lkas_disable()

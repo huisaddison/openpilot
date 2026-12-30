@@ -104,6 +104,12 @@ class TestShouldSilentLkasEnable(OpenpilotTestCase):
     cs = make_car_state(brake_pressed=True, standstill=True)
     assert mads.should_silent_lkas_enable(cs) is True
 
+  def test_soft_disable_without_no_entry_blocks_silent_enable(self, mocker):
+    mads, sd = make_mads(mocker, MadsSteeringModeOnBrake.REMAIN_ACTIVE)
+    sd.events.add(EventName.bigModelFailed)
+    cs = make_car_state(standstill=True)
+    assert mads.should_silent_lkas_enable(cs) is False
+
 
 # pause
 

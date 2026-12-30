@@ -390,22 +390,23 @@ class TestMADSToyotaCANLockstep(OpenpilotTestCase):
     assert rig.context(rig.sd.CS_prev) == "OFF"
     assert not rig.panda_lat and not rig.panda_lon
 
-    # OFF ignores LTA and Cancel (mads.h latches controls_allowed_lateral on mads_button rising edge
-    # independently of acc_main, so Python stays OFF and Panda's 3-tick heartbeat revokes lateral).
+    # OFF ignores LTA and Cancel immediately in both Python and Panda (acc_main_on interlock).
     assert rig.press_lta()[0] == "OFF"
-    assert not rig.mads.enabled and not rig.panda_lon
-    rig.revoke_armed_heartbeat()
-    assert not rig.panda_lat and not rig.panda_lon
+    assert not rig.mads.enabled and not rig.panda_lon and not rig.panda_lat
+    assert rig.last_mads_button_press == 0
     assert rig.am.current_alert.audible_alert == AudibleAlert.none
     rig.cancel_btn = 1
     assert rig.step()[0] == "OFF"
     assert not rig.panda_lat and not rig.panda_lon
     rig.cancel_btn = 0
 
-    # OFF -> ARMED (after 3 s heartbeat check, Panda revokes lateral)
+    # OFF -> ARMED (after 3 s heartbeat check, Panda revokes lateral; idle 0x412 at post-OFF toggle emits no phantom press)
     rig.main_on = 1
     assert rig.step()[0] == "ARMED"
     rig.revoke_armed_heartbeat()
+    assert not rig.panda_lat and not rig.panda_lon
+    assert rig.step(send_0x412=True)[0] == "ARMED"
+    assert rig.last_lta_button_events == 0 and rig.last_mads_button_press == 0
     assert not rig.panda_lat and not rig.panda_lon
     assert rig.am.current_alert.audible_alert == AudibleAlert.none
 

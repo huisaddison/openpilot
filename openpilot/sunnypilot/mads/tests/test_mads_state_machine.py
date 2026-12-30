@@ -843,7 +843,8 @@ class TestMADSDualContextStateMachine(OpenpilotTestCase):
           assert self.am.current_alert.audible_alert == AudibleAlert.none
 
   def test_preenable_soft_disable_does_not_oscillate_and_wrong_cruise_stays_paused(self):
-    # preEnabled (sd.enabled=True, sd.active=False) + ET.SOFT_DISABLE must initialize timer instead of flapping.
+    # preEnabled (sd.enabled=True, sd.active=False) + ET.SOFT_DISABLE must initialize timer,
+    # stay in softDisabling without flapping, and pause MADS (not disable) on 3.0s expiry.
     self.CP.pcmCruise = False
     self.car_events = CarEvents(self.CP)
     self.mads.steering_mode_on_brake = MadsSteeringModeOnBrake.REMAIN_ACTIVE
@@ -857,8 +858,84 @@ class TestMADSDualContextStateMachine(OpenpilotTestCase):
     assert self.mads.state_machine.state == State.softDisabling
     assert self.sd.state_machine.soft_disable_timer == int(SOFT_DISABLE_TIME / DT_CTRL)
     assert ET.SOFT_DISABLE in self.sd.state_machine.current_alert_types
-    self._step(sd_cs)
+    for _ in range(int(SOFT_DISABLE_TIME / DT_CTRL) - 1):
+      self._step(sd_cs)
+      assert self.mads.state_machine.state == State.softDisabling
+    # Timer expires while still in preEnabled -> State.paused (mads.enabled=True, mads.active=False).
+    assert self._step(sd_cs) == "LON_AND_LAT"
+    assert self.sd.enabled and not self.sd.active
+    assert self.mads.state_machine.state == State.paused
+    assert self.mads.enabled and not self.mads.active
+    for _ in range(20):
+      assert self._step(sd_cs) == "LON_AND_LAT"
+      assert self.mads.state_machine.state == State.paused
+    # Closing the door while still holding brake silently unpauses MADS; releasing brake activates both.
+    closed_brake_cs = _make_cs(cruise_available=True, cruise_enabled=False, brake_pressed=True, standstill=True, v_ego=0.0)
+    assert self._step(closed_brake_cs) == "LON_AND_LAT"
+    assert self.mads.state_machine.state == State.enabled
+    assert self.mads.enabled and self.mads.active
+    release_cs = _make_cs(cruise_available=True, cruise_enabled=False, brake_pressed=False, standstill=True, v_ego=0.0)
+    assert self._step(release_cs) == "LON_AND_LAT"
+    assert self.sd.enabled and self.sd.active and self.mads.enabled and self.mads.active
+
+    # ET.SOFT_DISABLE without ET.NO_ENTRY (bigModelFailed) in preEnabled stays paused without oscillating,
+    # and releasing brake transitions both selfdrive and MADS into softDisabling then ARMED together.
+    self._reset()
+    self.CP.pcmCruise = False
+    self.car_events = CarEvents(self.CP)
+    self.mads.steering_mode_on_brake = MadsSteeringModeOnBrake.REMAIN_ACTIVE
+    self._enter_armed()
+    self._step(_make_cs(cruise_available=True, cruise_enabled=False, brake_pressed=True, standstill=True, v_ego=0.0))
+    assert self._step(enable_cs) == "LON_AND_LAT"
+    assert self.sd.enabled and not self.sd.active
+    self._step(closed_brake_cs, extra_events=(EventName.bigModelFailed,))
     assert self.mads.state_machine.state == State.softDisabling
+    for _ in range(int(SOFT_DISABLE_TIME / DT_CTRL) - 1):
+      self._step(closed_brake_cs, extra_events=(EventName.bigModelFailed,))
+      assert self.mads.state_machine.state == State.softDisabling
+    assert self._step(closed_brake_cs, extra_events=(EventName.bigModelFailed,)) == "LON_AND_LAT"
+    assert self.mads.state_machine.state == State.paused
+    for _ in range(20):
+      assert self._step(closed_brake_cs, extra_events=(EventName.bigModelFailed,)) == "LON_AND_LAT"
+      assert self.mads.state_machine.state == State.paused
+      assert not self.sd.events_sp.has(EventNameSP.silentLkasEnable)
+    assert self._step(release_cs, extra_events=(EventName.bigModelFailed,)) == "LON_AND_LAT"
+    assert self.sd.enabled and self.sd.active and self.mads.enabled and self.mads.active
+    assert self.mads.state_machine.state == State.softDisabling
+    assert self.sd.state_machine.soft_disable_timer == int(SOFT_DISABLE_TIME / DT_CTRL)
+    # selfdrived transitions preEnabled->enabled on frame t, then enabled->softDisabling on frame t+1 (resetting timer to 300),
+    # so 300 more frames keep both in softDisabling and frame t+301 drops both to ARMED together.
+    for _ in range(int(SOFT_DISABLE_TIME / DT_CTRL)):
+      self._step(release_cs, extra_events=(EventName.bigModelFailed,))
+      assert self.mads.state_machine.state == State.softDisabling
+    assert self._step(release_cs, extra_events=(EventName.bigModelFailed,)) == "ARMED"
+    assert not self.sd.enabled and not self.mads.enabled
+
+    # Pressing Cancel while paused in preEnabled and on exact soft_disable_timer expiry both chime disengage.
+    for cancel_on_expiry in (False, True):
+      with self.subTest(cancel_on_expiry=cancel_on_expiry):
+        self._reset()
+        self.CP.pcmCruise = False
+        self.car_events = CarEvents(self.CP)
+        self.mads.steering_mode_on_brake = MadsSteeringModeOnBrake.REMAIN_ACTIVE
+        self._enter_armed()
+        self._step(_make_cs(cruise_available=True, cruise_enabled=False, brake_pressed=True, standstill=True, v_ego=0.0))
+        assert self._step(enable_cs) == "LON_AND_LAT"
+        self._step(sd_cs)
+        steps_before = int(SOFT_DISABLE_TIME / DT_CTRL) - 1 if cancel_on_expiry else int(SOFT_DISABLE_TIME / DT_CTRL) + 250
+        for _ in range(steps_before):
+          self._step(sd_cs)
+        cancel_cs = _make_cs(
+          cruise_available=True, cruise_enabled=False, brake_pressed=True, standstill=True, v_ego=0.0,
+          door_open=True, button_events=[_btn(ButtonType.cancel, True)],
+        )
+        assert self._step(cancel_cs) == "ARMED"
+        assert self.mads.state_machine.state == State.disabled
+        assert self.sd.events_sp.has(EventNameSP.lkasDisable)
+        assert self.am.alerts["lkasDisable/userDisable"].alert.audible_alert == AudibleAlert.disengage
+        assert self.am.alerts["lkasDisable/userDisable"].start_frame == self.frame
+        if not cancel_on_expiry:
+          assert self.am.current_alert.audible_alert == AudibleAlert.disengage
 
     # wrongCruiseMode ET.NO_ENTRY keeps State.paused paused instead of silently unpausing.
     self._reset()
