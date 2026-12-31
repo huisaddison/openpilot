@@ -89,6 +89,8 @@ class UIState(UIStateSP):
 
     # UI Status tracking
     self.status: UIStatus = UIStatus.DISENGAGED
+    self.lat_status: UIStatus = UIStatus.DISENGAGED
+    self.long_status: UIStatus = UIStatus.DISENGAGED
     self._started_frame: int = 0
     self.started_time: float = 0.0
     self._engaged_prev: bool = False
@@ -204,28 +206,11 @@ class UIState(UIStateSP):
         callback()
 
   def _update_status(self) -> None:
-    if self.started and self.sm.updated["selfdriveState"]:
-      ss = self.sm["selfdriveState"]
-      state = ss.state
-
-      if state in (log.SelfdriveState.OpenpilotState.preEnabled, log.SelfdriveState.OpenpilotState.overriding):
-        self.status = UIStatus.OVERRIDE
-      else:
-        self.status = UIStatus.ENGAGED if ss.enabled else UIStatus.DISENGAGED
-
-      if self.received_since_started("selfdriveStateSP"):
-        onroad_events = self.sm["onroadEvents"] if self.received_since_started("onroadEvents") else []
-        self.status = UIStatus(UIStateSP.update_status(ss, self.sm["selfdriveStateSP"], onroad_events))
-
-    # Check for engagement state changes
-    if self.engaged != self._engaged_prev:
-      for callback in self._engaged_transition_callbacks:
-        callback()
-      self._engaged_prev = self.engaged
-
-    # Handle onroad/offroad transition
+    # Handle onroad/offroad transition first so _started_frame gates stale prior-drive buffers immediately
     if self.started != self._started_prev or self.sm.frame == 1:
       self.status = UIStatus.DISENGAGED
+      self.lat_status = UIStatus.DISENGAGED
+      self.long_status = UIStatus.DISENGAGED
       if self.started:
         self._started_frame = self.sm.frame
         self.started_time = time.monotonic()
@@ -235,6 +220,37 @@ class UIState(UIStateSP):
         callback()
 
       self._started_prev = self.started
+
+    ss_updated = (
+      self.sm.updated.get("selfdriveState", False)
+      or self.sm.updated.get("selfdriveStateSP", False)
+      or self.sm.updated.get("onroadEvents", False)
+    ) and self.received_since_started("selfdriveState")
+    if self.started and ss_updated:
+      ss = self.sm["selfdriveState"]
+      state = ss.state
+      has_sp = self.received_since_started("selfdriveStateSP")
+      has_onroad_evt = self.received_since_started("onroadEvents")
+      ss_sp = self.sm["selfdriveStateSP"] if has_sp else None
+      onroad_events = self.sm["onroadEvents"] if has_onroad_evt else []
+
+      if state in (log.SelfdriveState.OpenpilotState.preEnabled, log.SelfdriveState.OpenpilotState.overriding):
+        self.status = UIStatus.OVERRIDE
+      else:
+        self.status = UIStatus.ENGAGED if ss.enabled else UIStatus.DISENGAGED
+
+      if has_sp:
+        self.status = UIStatus(UIStateSP.update_status(ss, ss_sp, onroad_events))
+
+      lat_str, long_str = UIStateSP.update_axis_statuses(ss, ss_sp, onroad_events, has_sp, has_onroad_evt)
+      self.lat_status = UIStatus(lat_str)
+      self.long_status = UIStatus(long_str)
+
+    # Check for engagement state changes
+    if self.engaged != self._engaged_prev:
+      for callback in self._engaged_transition_callbacks:
+        callback()
+      self._engaged_prev = self.engaged
 
   def _update_chestnut_state(self) -> None:
     detected = self.sm["deviceState"].chestnutPresent

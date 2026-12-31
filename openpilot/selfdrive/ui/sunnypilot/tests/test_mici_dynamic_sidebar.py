@@ -21,6 +21,7 @@ from openpilot.selfdrive.ui.mici.onroad.cameraview import CameraView
 from openpilot.selfdrive.ui.mici.onroad.confidence_ball import ConfidenceBall
 from openpilot.selfdrive.ui.mici.onroad.navigation import PANEL_WIDTH
 from openpilot.selfdrive.ui.mici.onroad.status import StatusFade
+from openpilot.selfdrive.ui.sunnypilot.ui_state import MADSState
 from openpilot.selfdrive.ui.ui_state import UIState, UIStatus, ui_state
 from openpilot.system.ui.lib.application import gui_app
 
@@ -91,13 +92,14 @@ def _make_view(screen_w: float = 536.0, screen_h: float = 240.0) -> AugmentedRoa
 
   view._hud_renderer = mock.Mock()
   view._hud_renderer._status = StatusFade(0.1)
+  view._hud_renderer._lat_status = StatusFade(0.1, lambda: ui_state.lat_status)
   view._hud_renderer._wheel_critical_filter = FirstOrderFilter(0.0, 0.1, dt)
   view._hud_renderer._wheel_angle_filter = FirstOrderFilter(0.0, 0.1, dt)
   view._hud_renderer._torque_bar = torque_bar
   view._hud_renderer.drawing_top_icons.return_value = False
 
   view._long_indicator = mock.Mock()
-  view._long_indicator._status = StatusFade(0.1)
+  view._long_indicator._status = StatusFade(0.1, lambda: ui_state.long_status)
   view._long_indicator._alpha_filter = FirstOrderFilter(np.zeros(2), 0.05, dt)
   view._long_indicator._lit_filters = [FirstOrderFilter(0.0, 0.1, dt) for _ in range(4)]
 
@@ -260,6 +262,8 @@ class TestMiciDynamicSidebar(OpenpilotTestCase):
     state._started_prev = True
     state._started_frame = 10
     state.status = UIStatus.DISENGAGED
+    state.lat_status = UIStatus.DISENGAGED
+    state.long_status = UIStatus.DISENGAGED
     state._engaged_prev = False
     state._engaged_transition_callbacks = []
     state._offroad_transition_callbacks = []
@@ -271,14 +275,14 @@ class TestMiciDynamicSidebar(OpenpilotTestCase):
           "selfdriveStateSP": 5,  # stale from previous drive (< _started_frame)
           "onroadEvents": 5,      # stale from previous drive (< _started_frame)
         }
-        self.updated = {"selfdriveState": True}
+        self.updated = {"selfdriveState": True, "selfdriveStateSP": False, "onroadEvents": False}
         self.ss_enabled = True
 
       def __getitem__(self, key: str):
         return {
           "selfdriveState": SimpleNamespace(state=arv.OpState.disabled, enabled=self.ss_enabled),
-          "selfdriveStateSP": SimpleNamespace(mads=SimpleNamespace(available=True, enabled=True, state=1)),
-          "onroadEvents": [SimpleNamespace(overrideLongitudinal=True)],
+          "selfdriveStateSP": SimpleNamespace(mads=SimpleNamespace(available=True, enabled=True, state=MADSState.enabled)),
+          "onroadEvents": [SimpleNamespace(overrideLongitudinal=True, overrideLateral=False)],
         }[key]
 
     state.sm = _SubSM()
@@ -290,12 +294,16 @@ class TestMiciDynamicSidebar(OpenpilotTestCase):
     state.sm.ss_enabled = False
     state._update_status()
     self.assertEqual(state.status, UIStatus.DISENGAGED)
+    self.assertEqual(state.lat_status, UIStatus.DISENGAGED)
+    self.assertEqual(state.long_status, UIStatus.DISENGAGED)
     self.assertFalse(state.engaged)
 
     # Once selfdriveStateSP arrives in this drive (even with stale overrideLongitudinal event), LAT_ONLY is recognized
     state.sm.recv_frame["selfdriveStateSP"] = 12
     state._update_status()
     self.assertEqual(state.status, UIStatus.LAT_ONLY)
+    self.assertEqual(state.lat_status, UIStatus.ENGAGED)
+    self.assertEqual(state.long_status, UIStatus.DISENGAGED)
     self.assertTrue(state.engaged)
 
   def test_offroad_resets_status_fade_and_child_filters(self):
@@ -319,11 +327,17 @@ class TestMiciDynamicSidebar(OpenpilotTestCase):
       view._status,
       view._confidence_ball._status,
       view._hud_renderer._status,
+      view._hud_renderer._lat_status,
       view._hud_renderer._torque_bar._status,
       view._long_indicator._status,
     )
     sm = _FakeSM(frame=5)
-    with mock.patch.object(ui_state, "sm", sm), mock.patch.object(ui_state, "status", UIStatus.ENGAGED):
+    with (
+      mock.patch.object(ui_state, "sm", sm),
+      mock.patch.object(ui_state, "status", UIStatus.ENGAGED),
+      mock.patch.object(ui_state, "lat_status", UIStatus.ENGAGED),
+      mock.patch.object(ui_state, "long_status", UIStatus.ENGAGED),
+    ):
       for fade in fades:
         fade.weight(UIStatus.ENGAGED)
 
@@ -350,7 +364,7 @@ class TestMiciDynamicSidebar(OpenpilotTestCase):
     view._hud_renderer.set_wheel_critical_icon.assert_called_once_with(False)
     view._driver_state_renderer.set_warning.assert_called_once_with(False)
 
-    for fade in (view._status, view._confidence_ball._status, view._hud_renderer._status, view._hud_renderer._torque_bar._status, view._long_indicator._status):
+    for fade in fades:
       self.assertFalse(fade._weights.initialized)
       self.assertEqual(fade._frame, -1)
 
@@ -394,9 +408,13 @@ class TestMiciDynamicSidebar(OpenpilotTestCase):
       view._alert_renderer.will_render.return_value = (alert, alert is None)
       scissors.clear()
       ball_draws.clear()
+      lat_status = UIStatus.ENGAGED if status in (UIStatus.LAT_ONLY, UIStatus.ENGAGED) else UIStatus.DISENGAGED
+      long_status = UIStatus.ENGAGED if status in (UIStatus.LONG_ONLY, UIStatus.ENGAGED) else UIStatus.DISENGAGED
       with (
         mock.patch.object(ui_state, "started", True),
         mock.patch.object(ui_state, "status", status),
+        mock.patch.object(ui_state, "lat_status", lat_status),
+        mock.patch.object(ui_state, "long_status", long_status),
         mock.patch.object(ui_state, "sm", sm),
         mock.patch.object(ui_state, "always_on_dm", always_on_dm),
         mock.patch.object(ui_state, "navigation_enabled", nav),
@@ -511,6 +529,7 @@ class TestMiciDynamicSidebar(OpenpilotTestCase):
       with self.subTest(disarm_from=engaged_status):
         def _hud_step(_rect):
           view._hud_renderer._status.weight(UIStatus.DISENGAGED)
+          view._hud_renderer._lat_status.weight(UIStatus.DISENGAGED)
           view._hud_renderer._wheel_critical_filter.update(0.0)
 
         def _dm_step():
@@ -526,10 +545,16 @@ class TestMiciDynamicSidebar(OpenpilotTestCase):
           _step(True, status=engaged_status)
         self.assertEqual(view._side_panel, SIDE_PANEL_WIDTH)
         engaged_idx = list(UIStatus).index(engaged_status)
+        axis_engaged_idx = list(UIStatus).index(UIStatus.ENGAGED)
+        lat_only_idx = list(UIStatus).index(UIStatus.LAT_ONLY)
         disengaged_idx = list(UIStatus).index(UIStatus.DISENGAGED)
         self.assertGreater(view._status._weights.x[engaged_idx], 0.99)
         self.assertGreater(view._hud_renderer._status._weights.x[engaged_idx], 0.99)
-        self.assertGreater(view._long_indicator._status._weights.x[engaged_idx], 0.99)
+        self.assertGreater(view._hud_renderer._lat_status._weights.x[axis_engaged_idx], 0.99)
+        if engaged_status == UIStatus.LAT_ONLY:
+          self.assertGreater(view._long_indicator._status._weights.x[disengaged_idx], 0.99)
+        else:
+          self.assertGreater(view._long_indicator._status._weights.x[axis_engaged_idx], 0.99)
         view._hud_renderer._wheel_critical_filter.x = 1.0
         view._driver_state_renderer._warning_filter.x = 1.0
         view._driver_state_renderer._color_fade_filter.x = 0.0
@@ -542,8 +567,15 @@ class TestMiciDynamicSidebar(OpenpilotTestCase):
         view._long_indicator.render.side_effect = None
         view._driver_state_renderer.render.side_effect = None
         self.assertEqual(view._side_panel, 0)
-        for fade in (view._status, view._confidence_ball._status, view._hud_renderer._status, view._long_indicator._status):
-          self.assertLess(fade._weights.x[engaged_idx], 0.01)
+        for fade in (
+          view._status,
+          view._confidence_ball._status,
+          view._hud_renderer._status,
+          view._hud_renderer._lat_status,
+          view._long_indicator._status,
+        ):
+          self.assertLess(fade._weights.x[axis_engaged_idx], 0.01)
+          self.assertLess(fade._weights.x[lat_only_idx], 0.01)
           self.assertGreater(fade._weights.x[disengaged_idx], 0.99)
         self.assertLess(view._hud_renderer._wheel_critical_filter.x, 0.01)
         self.assertLess(view._driver_state_renderer._warning_filter.x, 0.01)

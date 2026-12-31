@@ -211,6 +211,7 @@ class AugmentedRoadView(CameraView):
     self._confidence_ball._confidence_filter.x = 0.0
     self._hud_renderer.set_wheel_critical_icon(False)
     self._hud_renderer._status.reset()
+    self._hud_renderer._lat_status.reset()
     self._hud_renderer._wheel_critical_filter.x = 0.0
     self._hud_renderer._wheel_angle_filter.x = 0.0
     self._hud_renderer._torque_bar._status.reset()
@@ -381,6 +382,7 @@ class AugmentedRoadView(CameraView):
       # Keep StatusFade and alert filters stepping while hidden so re-arming never flashes stale colors
       self._status.weight(UIStatus.DISENGAGED)
       self._hud_renderer._status.weight(UIStatus.DISENGAGED)
+      self._hud_renderer._lat_status.weight(UIStatus.DISENGAGED)
       self._long_indicator._status.weight(UIStatus.DISENGAGED)
       self._hud_renderer._wheel_critical_filter.update(0.0)
       self._driver_state_renderer._warning_filter.update(self._driver_state_renderer._warning)

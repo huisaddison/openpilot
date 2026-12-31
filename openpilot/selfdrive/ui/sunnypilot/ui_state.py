@@ -139,7 +139,7 @@ class UIStateSP:
       if not mads.available:
         return "override"
 
-      if any(e.overrideLongitudinal for e in onroad_evt):
+      if any(getattr(e, "overrideLongitudinal", False) for e in onroad_evt):
         return "override"
 
     if mads_state in (MADSState.paused, MADSState.overriding):
@@ -162,6 +162,45 @@ class UIStateSP:
       return "long_only"
 
     return "disengaged"
+
+  @staticmethod
+  def update_axis_statuses(ss, ss_sp, onroad_evt, has_sp: bool, has_onroad_evt: bool) -> tuple[str, str]:
+    if not ss.enabled:
+      long_status = "disengaged"
+    elif ss.state == OpenpilotState.preEnabled:
+      long_status = "override"
+    elif ss.state == OpenpilotState.overriding:
+      if has_onroad_evt:
+        long_status = "override" if any(getattr(e, "overrideLongitudinal", False) for e in onroad_evt) else "engaged"
+      elif has_sp and ss_sp is not None and ss_sp.mads.available:
+        long_status = "engaged"
+      else:
+        long_status = "override"
+    else:
+      long_status = "engaged"
+
+    if has_sp and ss_sp is not None and ss_sp.mads.available:
+      mads = ss_sp.mads
+      if not mads.enabled:
+        lat_status = "disengaged"
+      elif mads.state in (MADSState.paused, MADSState.overriding):
+        lat_status = "override"
+      else:
+        lat_status = "engaged"
+    else:
+      if not ss.enabled:
+        lat_status = "disengaged"
+      elif ss.state == OpenpilotState.preEnabled:
+        lat_status = "override"
+      elif ss.state == OpenpilotState.overriding:
+        if has_onroad_evt:
+          lat_status = "override" if any(getattr(e, "overrideLateral", False) for e in onroad_evt) else "engaged"
+        else:
+          lat_status = "override"
+      else:
+        lat_status = "engaged"
+
+    return lat_status, long_status
 
   def update_params(self) -> None:
     CP_SP_bytes = self.params.get("CarParamsSPPersistent")

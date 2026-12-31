@@ -3,6 +3,7 @@ Engaged and override can flap every frame (gas taps, steer override on driver to
 so anything that looks different between them fades with a StatusFade instead of switching on ui_state.status.
 Override holds until engaged for OVERRIDE_HOLD, so flapping shows a steady override.
 """
+from collections.abc import Callable
 import numpy as np
 import raylib_nb as rl
 from openpilot.common.filter_simple import FirstOrderFilter
@@ -18,20 +19,24 @@ def lerp_color(a: rl.Color, b: rl.Color, t: float) -> rl.Color:
 
 
 class StatusFade:
-  """ui_state.status as weights, faded with rc and stepped once per frame"""
-  def __init__(self, rc: float):
+  """ui_state.status (or status_fn) as weights, faded with rc and stepped once per frame"""
+  def __init__(self, rc: float, status_fn: Callable[[], UIStatus] | None = None):
     self._weights = FirstOrderFilter(np.zeros(len(STATUSES)), rc, 1 / gui_app.target_fps, initialized=False)
     self._frame = -1
     self._override_time = float('-inf')
+    self._status_fn = status_fn
 
   def _update(self) -> np.ndarray:
     if ui_state.sm.frame != self._frame:
       self._frame = ui_state.sm.frame
       now = rl.get_time()
-      if ui_state.status == UIStatus.OVERRIDE:
+      raw_status = ui_state.status if self._status_fn is None else self._status_fn()
+      if raw_status == UIStatus.OVERRIDE:
         self._override_time = now
-      held = ui_state.status == UIStatus.ENGAGED and now - self._override_time < OVERRIDE_HOLD
-      status = UIStatus.OVERRIDE if held else ui_state.status
+      elif raw_status == UIStatus.DISENGAGED:
+        self._override_time = float('-inf')
+      held = raw_status == UIStatus.ENGAGED and now - self._override_time < OVERRIDE_HOLD
+      status = UIStatus.OVERRIDE if held else raw_status
       self._weights.update(np.array([status == s for s in STATUSES], dtype=float))
     return self._weights.x
 
