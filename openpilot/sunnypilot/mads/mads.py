@@ -195,10 +195,8 @@ class ModularAssistiveDrivingSystem:
       self.add_lkas_disable()
 
     if lkas_pressed and (CS.cruiseState.available or self.allow_always):
-      if not self.selfdrive.enabled and not self.selfdrive.enabled_prev:
-        if self.enabled:
-          self.add_lkas_disable()
-        elif not cancel_pressed and not self.events_sp.has(EventNameSP.lkasEnable):
+      if not self.enabled and not self.selfdrive.enabled and not self.selfdrive.enabled_prev:
+        if not cancel_pressed and not self.events_sp.has(EventNameSP.lkasEnable):
           self.events_sp.add(EventNameSP.lkasEnable)
 
     if not CS.cruiseState.available and not self.no_main_cruise:

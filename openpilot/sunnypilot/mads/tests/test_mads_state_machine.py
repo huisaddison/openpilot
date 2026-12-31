@@ -463,11 +463,30 @@ class TestMADSDualContextStateMachine(OpenpilotTestCase):
       assert self._step(_make_cs(cruise_available=True, cruise_enabled=False, brake_pressed=True, standstill=standstill, v_ego=v_ego)) == "LAT_ONLY"
       assert self.mads.enabled and self.mads.active
 
-  def test_lat_only_lta_to_armed(self):
+  def test_lat_only_ignores_lta(self):
     self._enter_lat_only()
+    for _ in range(25):
+      assert self._step(_make_cs(cruise_available=True, cruise_enabled=False)) == "LAT_ONLY"
     ctx = self._step(_make_cs(cruise_available=True, cruise_enabled=False, button_events=[_btn(ButtonType.lkas, True), _btn(ButtonType.lkas, False)]))
+    assert ctx == "LAT_ONLY"
+    assert self.mads.enabled and self.mads.active
+    assert not self.sd.events_sp.has(EventNameSP.lkasDisable)
+    assert self.am.current_alert.audible_alert == AudibleAlert.none
+
+    # Pressing LTA while in LAT_ONLY State.paused is also ignored; Cancel exits to ARMED.
+    assert self._step(_make_cs(cruise_available=True, cruise_enabled=False, standstill=True, v_ego=0.0, gear_shifter=GearShifter.park)) == "LAT_ONLY"
+    assert self.mads.state_machine.state == State.paused
+    ctx = self._step(_make_cs(cruise_available=True, cruise_enabled=False, standstill=True, v_ego=0.0,
+                              gear_shifter=GearShifter.park, button_events=[_btn(ButtonType.lkas, True)]))
+    assert ctx == "LAT_ONLY"
+    assert self.mads.state_machine.state == State.paused
+    assert not self.sd.events_sp.has(EventNameSP.lkasDisable)
+    assert self.am.current_alert.audible_alert == AudibleAlert.none
+    ctx = self._step(_make_cs(cruise_available=True, cruise_enabled=False, standstill=True, v_ego=0.0,
+                              gear_shifter=GearShifter.park, button_events=[_btn(ButtonType.cancel, True)]))
     assert ctx == "ARMED"
-    assert not self.mads.enabled and not self.mads.active
+    assert self.mads.state_machine.state == State.disabled
+    assert self.sd.events_sp.events.count(EventNameSP.lkasDisable) == 1
 
   def test_lat_only_cancel_to_armed_and_release_does_not_disable_next_lta(self):
     self._enter_lat_only()
@@ -629,25 +648,34 @@ class TestMADSDualContextStateMachine(OpenpilotTestCase):
     assert self._step(_make_cs(cruise_available=False, cruise_enabled=False, v_ego=0.0, standstill=True, gear_shifter=GearShifter.drive)) == "OFF"
     assert self.mads.state_machine.state == State.disabled
 
-  def test_lat_only_same_frame_pause_and_lta_or_cancel_exits_to_armed(self):
+  def test_lat_only_same_frame_pause_with_cancel_exits_and_lta_pauses(self):
     pause_cases = (
       ("door_open", {"standstill": True, "v_ego": 0.0, "door_open": True}),
       ("park", {"standstill": True, "v_ego": 0.0, "gear_shifter": GearShifter.park}),
       ("reverse", {"standstill": False, "v_ego": 1.0, "gear_shifter": GearShifter.reverse}),
       ("park_brake", {"standstill": False, "v_ego": 5.0, "parking_brake": True}),
     )
-    for btn_type in (ButtonType.lkas, ButtonType.cancel):
-      for name, pause_kwargs in pause_cases:
-        with self.subTest(button=btn_type, case=name):
-          self._reset()
-          self._enter_lat_only()
-          exit_cs = _make_cs(cruise_available=True, cruise_enabled=False, button_events=[_btn(btn_type, True)], **pause_kwargs)
-          assert self._step(exit_cs) == "ARMED"
-          assert self.mads.state_machine.state == State.disabled
-          assert not self.sd.events_sp.has(EventNameSP.silentLkasDisable)
-          assert self.sd.events_sp.events.count(EventNameSP.lkasDisable) == 1
-          assert self._step(_make_cs(cruise_available=True, cruise_enabled=False)) == "ARMED"
-          assert self.mads.state_machine.state == State.disabled
+    for name, pause_kwargs in pause_cases:
+      with self.subTest(button="cancel", case=name):
+        self._reset()
+        self._enter_lat_only()
+        exit_cs = _make_cs(cruise_available=True, cruise_enabled=False, button_events=[_btn(ButtonType.cancel, True)], **pause_kwargs)
+        assert self._step(exit_cs) == "ARMED"
+        assert self.mads.state_machine.state == State.disabled
+        assert not self.sd.events_sp.has(EventNameSP.silentLkasDisable)
+        assert self.sd.events_sp.events.count(EventNameSP.lkasDisable) == 1
+        assert self._step(_make_cs(cruise_available=True, cruise_enabled=False)) == "ARMED"
+        assert self.mads.state_machine.state == State.disabled
+
+      with self.subTest(button="lta", case=name):
+        self._reset()
+        self._enter_lat_only()
+        pause_cs = _make_cs(cruise_available=True, cruise_enabled=False, button_events=[_btn(ButtonType.lkas, True)], **pause_kwargs)
+        assert self._step(pause_cs) == "LAT_ONLY"
+        assert self.mads.state_machine.state == State.paused
+        assert not self.sd.events_sp.has(EventNameSP.lkasDisable)
+        assert self._step(_make_cs(cruise_available=True, cruise_enabled=False)) == "LAT_ONLY"
+        assert self.mads.state_machine.state == State.enabled
 
   def test_armed_lta_with_no_entry_refuses_without_paused_latch_or_spam(self):
     cases = (

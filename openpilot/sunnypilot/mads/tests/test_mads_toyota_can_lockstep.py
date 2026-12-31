@@ -383,9 +383,10 @@ class TestMADSToyotaCANLockstep(OpenpilotTestCase):
 
   def test_full_4_context_ux_contract(self):
     # (OFF -> ARMED -> OFF, OFF ignores LTA/SET/Cancel, ARMED NO_ENTRY in Park,
-    #  ARMED -> LAT_ONLY -> Brake stays LAT_ONLY -> Paused silent pause/resume ->
-    #  Paused Cancel/LTA/Main OFF disengage chime -> LAT_ONLY -> LON_AND_LAT engage chime ->
-    #  LON_AND_LAT ignores LTA -> LON_AND_LAT Brake/Cancel -> ARMED disengage chime)
+    #  ARMED -> LAT_ONLY -> LTA ignored -> Brake stays LAT_ONLY -> Paused silent pause/resume ->
+    #  Paused ignores LTA, Cancel/Main OFF disengage chime -> rapid <1s Cancel -> LTA ->
+    #  LAT_ONLY -> LON_AND_LAT engage chime -> LON_AND_LAT ignores LTA ->
+    #  LON_AND_LAT Brake/Cancel -> ARMED disengage chime)
     rig = LockstepToyotaRig(self._mocker, boot_lda_sa_toggle=1, boot_lkas_status=0)
     assert rig.context(rig.sd.CS_prev) == "OFF"
     assert not rig.panda_lat and not rig.panda_lon
@@ -431,6 +432,11 @@ class TestMADSToyotaCANLockstep(OpenpilotTestCase):
     rig.settle(25)
     assert rig.am.current_alert.audible_alert == AudibleAlert.none
 
+    # LAT_ONLY ignores LTA (engage-only)
+    assert rig.press_lta()[0] == "LAT_ONLY"
+    assert rig.panda_lat and not rig.panda_lon
+    assert rig.am.current_alert.audible_alert == AudibleAlert.none
+
     # LAT_ONLY + Brake -> stays LAT_ONLY
     rig.brake_pressed = 1
     assert rig.step()[0] == "LAT_ONLY"
@@ -451,19 +457,20 @@ class TestMADSToyotaCANLockstep(OpenpilotTestCase):
     rig.speed_kph = 40.0
     rig.settle(25)
 
-    # Paused explicit exits (Cancel, LTA, Main Cruise OFF) -> AudibleAlert.disengage
-    for exit_kind in ("cancel", "lta", "main_off"):
+    # Paused ignores LTA; explicit exits (Cancel, Main Cruise OFF) -> AudibleAlert.disengage
+    for exit_kind in ("cancel", "main_off"):
       with self.subTest(paused_exit=exit_kind):
         rig.speed_kph = 0.0
         rig.gear = GEAR_PARK
         rig.step()
         assert rig.mads.state_machine.state == State.paused
+        assert rig.press_lta()[0] == "LAT_ONLY"
+        assert rig.mads.state_machine.state == State.paused
+        assert rig.am.current_alert.audible_alert == AudibleAlert.none
         if exit_kind == "cancel":
           rig.cancel_btn = 1
           assert rig.step()[0] == "ARMED"
           rig.cancel_btn = 0
-        elif exit_kind == "lta":
-          assert rig.press_lta()[0] == "ARMED"
         else:
           rig.main_on = 0
           assert rig.step()[0] == "OFF"
@@ -480,7 +487,20 @@ class TestMADSToyotaCANLockstep(OpenpilotTestCase):
         rig.settle(25)
         assert rig.am.current_alert.audible_alert == AudibleAlert.none
 
-    # LAT_ONLY -> Cancel -> ARMED (disengage chime)
+    # LAT_ONLY -> Cancel -> ARMED -> rapid < 1 s LTA re-engage -> Cancel -> ARMED
+    rig.cancel_btn = 1
+    assert rig.step()[0] == "ARMED"
+    assert rig.am.current_alert.audible_alert == AudibleAlert.disengage
+    rig.cancel_btn = 0
+    rig.settle(4)  # +40 ms (< 1 s, before Panda heartbeat revocation)
+    assert rig.press_lta()[0] == "LAT_ONLY"
+    assert rig.panda_lat and not rig.panda_lon
+    assert rig.am.current_alert.alert_type == "lkasEnable/enable"
+    assert rig.am.current_alert.audible_alert == AudibleAlert.engage
+    assert rig._tx_active_lta_allowed()
+    rig.settle(25)
+    assert rig.am.current_alert.audible_alert == AudibleAlert.none
+
     rig.cancel_btn = 1
     assert rig.step()[0] == "ARMED"
     assert rig.am.current_alert.audible_alert == AudibleAlert.disengage
