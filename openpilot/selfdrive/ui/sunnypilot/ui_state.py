@@ -10,6 +10,7 @@ from enum import Enum
 from openpilot.cereal import messaging, log, custom
 from opendbc.car.structs import car
 from opendbc.sunnypilot.car.interfaces import has_bsm
+from openpilot.common.constants import CV
 from openpilot.common.params import Params
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.display import OnroadBrightness
 from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, get_active_source
@@ -36,6 +37,19 @@ class UIStateSP:
   chestnut_active: bool | None
   chestnut_loading: bool
   is_offroad: Callable[[], bool]
+  is_metric: bool = False
+  blinker_pause_lateral_control: bool = False
+  blinker_min_lateral_control_speed: int = 20
+  blinker_lateral_reengage_delay: int = 0
+  _blinker_pause_timer: float = 0.0
+  _blinker_pause_active: bool = False
+  _blinker_pause_applied: bool = False
+  _blinker_pause_last_t: float | None = None
+  lat_blinker_paused: bool = False
+  lat_soft_disabling: bool = False
+  one_blinker_active: bool = False
+  _lat_override_from_blinker_only: bool = False
+  _last_non_blinker_override_t: float = float('-inf')
 
   def __init__(self):
     self.params = Params()
@@ -74,6 +88,8 @@ class UIStateSP:
     self.custom_torque_params: bool = False
     self.torque_override_enabled: bool = False
     self._sp_initialized: bool = False
+    self._update_blinker_pause_params()
+    self.reset_blinker_pause_lateral()
 
   def update(self) -> None:
     if self.sunnylink_enabled:
@@ -163,8 +179,61 @@ class UIStateSP:
 
     return "disengaged"
 
+  def _update_blinker_pause_params(self) -> None:
+    self.blinker_pause_lateral_control = self.params.get_bool("BlinkerPauseLateralControl")
+    min_speed = self.params.get("BlinkerMinLateralControlSpeed", return_default=True)
+    self.blinker_min_lateral_control_speed = 20 if min_speed is None else max(0, int(min_speed))
+    reengage_delay = self.params.get("BlinkerLateralReengageDelay", return_default=True)
+    self.blinker_lateral_reengage_delay = 0 if reengage_delay is None else max(0, int(reengage_delay))
+
+  def reset_blinker_pause_lateral(self) -> None:
+    self._blinker_pause_timer = 0.0
+    self._blinker_pause_active = False
+    self._blinker_pause_applied = False
+    self._blinker_pause_last_t = None
+    self.lat_blinker_paused = False
+    self.lat_soft_disabling = False
+    self.one_blinker_active = False
+    self._lat_override_from_blinker_only = False
+    self._last_non_blinker_override_t = float('-inf')
+
+  def update_blinker_pause_lateral(self, cs, now: float) -> bool:
+    enabled = self.blinker_pause_lateral_control
+    is_metric = self.is_metric
+    min_speed = self.blinker_min_lateral_control_speed
+    reengage_delay = self.blinker_lateral_reengage_delay
+
+    if cs is None:
+      self.reset_blinker_pause_lateral()
+      return False
+
+    if not enabled:
+      self._blinker_pause_last_t = now
+      self._blinker_pause_active = False
+      self.one_blinker_active = False
+      return False
+
+    dt = 0.0 if self._blinker_pause_last_t is None else max(0.0, now - self._blinker_pause_last_t)
+    self._blinker_pause_last_t = now
+
+    one_blinker = bool(getattr(cs, "leftBlinker", False)) != bool(getattr(cs, "rightBlinker", False))
+    self.one_blinker_active = one_blinker
+    speed_factor = CV.KPH_TO_MS if is_metric else CV.MPH_TO_MS
+    below_speed = getattr(cs, "vEgo", 0.0) < min_speed * speed_factor
+
+    if one_blinker and below_speed:
+      self._blinker_pause_timer = float(reengage_delay)
+    elif self._blinker_pause_timer > 0.0:
+      remaining = self._blinker_pause_timer - dt
+      self._blinker_pause_timer = 0.0 if remaining <= 1e-9 else remaining
+
+    self._blinker_pause_active = (one_blinker and below_speed) or self._blinker_pause_timer > 0.0
+    return self._blinker_pause_active
+
   @staticmethod
-  def update_axis_statuses(ss, ss_sp, onroad_evt, has_sp: bool, has_onroad_evt: bool) -> tuple[str, str]:
+  def _compute_axis_statuses(
+    ss, ss_sp, onroad_evt, has_sp: bool, has_onroad_evt: bool, blinker_paused: bool = False
+  ) -> tuple[str, str, bool, bool]:
     if not ss.enabled:
       long_status = "disengaged"
     elif ss.state == OpenpilotState.preEnabled:
@@ -179,12 +248,20 @@ class UIStateSP:
     else:
       long_status = "engaged"
 
+    lat_blinker_paused = False
+    lat_soft_disabling = False
     if has_sp and ss_sp is not None and ss_sp.mads.available:
       mads = ss_sp.mads
       if not mads.enabled:
         lat_status = "disengaged"
       elif mads.state in (MADSState.paused, MADSState.overriding):
         lat_status = "override"
+      elif mads.state == MADSState.softDisabling:
+        lat_status = "engaged"
+        lat_soft_disabling = True
+      elif blinker_paused:
+        lat_status = "override"
+        lat_blinker_paused = True
       else:
         lat_status = "engaged"
     else:
@@ -194,12 +271,33 @@ class UIStateSP:
         lat_status = "override"
       elif ss.state == OpenpilotState.overriding:
         if has_onroad_evt:
-          lat_status = "override" if any(getattr(e, "overrideLateral", False) for e in onroad_evt) else "engaged"
+          if any(getattr(e, "overrideLateral", False) for e in onroad_evt):
+            lat_status = "override"
+          elif blinker_paused:
+            lat_status = "override"
+            lat_blinker_paused = True
+          else:
+            lat_status = "engaged"
         else:
           lat_status = "override"
+      elif ss.state == OpenpilotState.softDisabling:
+        lat_status = "engaged"
+        lat_soft_disabling = True
+      elif blinker_paused:
+        lat_status = "override"
+        lat_blinker_paused = True
       else:
         lat_status = "engaged"
 
+    return lat_status, long_status, lat_blinker_paused, lat_soft_disabling
+
+  @staticmethod
+  def update_axis_statuses(
+    ss, ss_sp, onroad_evt, has_sp: bool, has_onroad_evt: bool, blinker_paused: bool = False
+  ) -> tuple[str, str]:
+    lat_status, long_status, _, _ = UIStateSP._compute_axis_statuses(
+      ss, ss_sp, onroad_evt, has_sp, has_onroad_evt, blinker_paused=blinker_paused
+    )
     return lat_status, long_status
 
   def update_params(self) -> None:
@@ -242,6 +340,7 @@ class UIStateSP:
     self.boot_offroad_mode = self.params.get("DeviceBootMode", return_default=True)
     self.always_offroad = self.params.get_bool("OffroadMode")
     self.screensaver_enabled = self.params.get_bool("ScreenSaverEnabled")
+    self._update_blinker_pause_params()
 
     if not self._sp_initialized:
       self._sp_initialized = True

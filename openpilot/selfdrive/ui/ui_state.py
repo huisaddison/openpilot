@@ -153,7 +153,7 @@ class UIState(UIStateSP):
     return not self.started
 
   def received_since_started(self, service: str) -> bool:
-    return self.sm.recv_frame[service] > self._started_frame
+    return self.sm.recv_frame.get(service, 0) > self._started_frame
 
   def update(self) -> None:
     self.prime_state.start()  # start thread after manager forks ui
@@ -206,14 +206,16 @@ class UIState(UIStateSP):
         callback()
 
   def _update_status(self) -> None:
+    now = time.monotonic()
     # Handle onroad/offroad transition first so _started_frame gates stale prior-drive buffers immediately
     if self.started != self._started_prev or self.sm.frame == 1:
       self.status = UIStatus.DISENGAGED
       self.lat_status = UIStatus.DISENGAGED
       self.long_status = UIStatus.DISENGAGED
+      self.reset_blinker_pause_lateral()
       if self.started:
         self._started_frame = self.sm.frame
-        self.started_time = time.monotonic()
+        self.started_time = now
         self.chestnut_present = self.sm["deviceState"].chestnutPresent or (self.chestnut_compiled and self.usb_connected and not usb_host_connected())
 
       for callback in self._offroad_transition_callbacks:
@@ -221,12 +223,21 @@ class UIState(UIStateSP):
 
       self._started_prev = self.started
 
+    if self.started:
+      cs = self.sm["carState"] if self.received_since_started("carState") else None
+      blinker_paused = self.update_blinker_pause_lateral(cs, now)
+    else:
+      self.reset_blinker_pause_lateral()
+      blinker_paused = False
+
+    has_ss = self.received_since_started("selfdriveState")
     ss_updated = (
       self.sm.updated.get("selfdriveState", False)
       or self.sm.updated.get("selfdriveStateSP", False)
       or self.sm.updated.get("onroadEvents", False)
-    ) and self.received_since_started("selfdriveState")
-    if self.started and ss_updated:
+    ) and has_ss
+    blinker_dirty = blinker_paused != self._blinker_pause_applied
+    if self.started and has_ss and (ss_updated or blinker_dirty):
       ss = self.sm["selfdriveState"]
       state = ss.state
       has_sp = self.received_since_started("selfdriveStateSP")
@@ -234,17 +245,33 @@ class UIState(UIStateSP):
       ss_sp = self.sm["selfdriveStateSP"] if has_sp else None
       onroad_events = self.sm["onroadEvents"] if has_onroad_evt else []
 
-      if state in (log.SelfdriveState.OpenpilotState.preEnabled, log.SelfdriveState.OpenpilotState.overriding):
-        self.status = UIStatus.OVERRIDE
-      else:
-        self.status = UIStatus.ENGAGED if ss.enabled else UIStatus.DISENGAGED
+      if ss_updated:
+        if state in (log.SelfdriveState.OpenpilotState.preEnabled, log.SelfdriveState.OpenpilotState.overriding):
+          self.status = UIStatus.OVERRIDE
+        else:
+          self.status = UIStatus.ENGAGED if ss.enabled else UIStatus.DISENGAGED
 
-      if has_sp:
-        self.status = UIStatus(UIStateSP.update_status(ss, ss_sp, onroad_events))
+        if has_sp:
+          self.status = UIStatus(UIStateSP.update_status(ss, ss_sp, onroad_events))
 
-      lat_str, long_str = UIStateSP.update_axis_statuses(ss, ss_sp, onroad_events, has_sp, has_onroad_evt)
+      lat_str, long_str, lat_blinker_paused, lat_soft_disabling = UIStateSP._compute_axis_statuses(
+        ss, ss_sp, onroad_events, has_sp, has_onroad_evt, blinker_paused=blinker_paused
+      )
       self.lat_status = UIStatus(lat_str)
       self.long_status = UIStatus(long_str)
+      self.lat_blinker_paused = lat_blinker_paused
+      self.lat_soft_disabling = lat_soft_disabling
+      self._blinker_pause_applied = blinker_paused
+
+    if self.started and has_ss:
+      if self.lat_status == UIStatus.OVERRIDE:
+        if not self.lat_blinker_paused:
+          self._last_non_blinker_override_t = now
+          self._lat_override_from_blinker_only = False
+        elif now - self._last_non_blinker_override_t >= 0.3:
+          self._lat_override_from_blinker_only = True
+      elif self.lat_status == UIStatus.DISENGAGED:
+        self._last_non_blinker_override_t = float('-inf')
 
     # Check for engagement state changes
     if self.engaged != self._engaged_prev:

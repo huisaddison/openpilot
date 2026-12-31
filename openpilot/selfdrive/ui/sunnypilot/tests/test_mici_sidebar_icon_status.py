@@ -15,7 +15,10 @@ import raylib_nb as rl
 
 from openpilot.cereal import custom, log
 from openpilot.common.basedir import BASEDIR
+from openpilot.common.constants import CV
+from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
+from openpilot.selfdrive.ui import ui_state as ui_state_mod
 from openpilot.selfdrive.ui.mici.onroad import (
   DIMMED_ICON_ALPHA,
   ENGAGED_GREEN,
@@ -34,6 +37,7 @@ from openpilot.selfdrive.ui.mici.onroad.long_indicator import LongIndicator
 from openpilot.selfdrive.ui.mici.onroad.status import OVERRIDE_HOLD, StatusFade
 from openpilot.selfdrive.ui.sunnypilot.mici.onroad.hud_renderer import HudRendererSP
 from openpilot.selfdrive.ui.ui_state import ChestnutState, UIState, UIStatus, ui_state
+from openpilot.sunnypilot.selfdrive.controls.lib.blinker_pause_lateral import BlinkerPauseLateral
 from openpilot.system.ui.lib.application import gui_app
 
 OpenpilotState = log.SelfdriveState.OpenpilotState
@@ -547,3 +551,355 @@ class TestMiciSidebarIconStatus(OpenpilotTestCase):
       self.assertEqual(fade._frame, -1)
       self.assertFalse(fade._weights.initialized)
       self.assertEqual(fade._override_time, float("-inf"))
+
+  def test_blinker_pause_state_matrix_and_isolation(self):
+    D, O, E = UIStatus.DISENGAGED, UIStatus.OVERRIDE, UIStatus.ENGAGED
+    S, M = OpenpilotState, MADSState
+    cases = [
+      # (name, ss_en, ss_st, mads_av, mads_en, mads_st, evts, has_evt, exp_lat, exp_long, exp_bp, exp_sd)
+      ("armed", False, S.disabled, True, False, M.disabled, [], True, D, D, False, False),
+      ("long_only", True, S.enabled, True, False, M.disabled, [], True, D, E, False, False),
+      ("lat_only", False, S.disabled, True, True, M.enabled, [], True, O, D, True, False),
+      ("lat_only_paused", False, S.disabled, True, True, M.paused, [], True, O, D, False, False),
+      ("lat_only_overriding", False, S.disabled, True, True, M.overriding, [_evt(override_lat=True)], True, O, D, False, False),
+      ("lat_only_soft_disabling", False, S.disabled, True, True, M.softDisabling, [], True, E, D, False, True),
+      ("lon_and_lat", True, S.enabled, True, True, M.enabled, [], True, O, E, True, False),
+      ("lon_and_lat_gas_override", True, S.overriding, True, True, M.enabled, [_evt(override_long=True)], True, O, O, True, False),
+      ("lon_and_lat_steer_override", True, S.overriding, True, True, M.overriding, [_evt(override_lat=True)], True, O, E, False, False),
+      ("lon_and_lat_soft_disabling", True, S.softDisabling, True, True, M.softDisabling, [], True, E, E, False, True),
+      ("pre_enabled_mads_active", True, S.preEnabled, True, True, M.enabled, [], True, O, O, True, False),
+      ("non_mads_enabled", True, S.enabled, False, False, M.disabled, [], True, O, E, True, False),
+      ("non_mads_gas_only", True, S.overriding, False, False, M.disabled, [_evt(override_long=True)], True, O, O, True, False),
+      ("non_mads_steer_only", True, S.overriding, False, False, M.disabled, [_evt(override_lat=True)], True, O, E, False, False),
+      ("non_mads_no_events", True, S.overriding, False, False, M.disabled, [], False, O, O, False, False),
+      ("non_mads_soft_disabling", True, S.softDisabling, False, False, M.disabled, [], True, E, E, False, True),
+      ("non_mads_pre_enabled", True, S.preEnabled, False, False, M.disabled, [], True, O, O, False, False),
+    ]
+
+    for name, ss_en, ss_st, mads_av, mads_en, mads_st, evts, has_evt, exp_lat, exp_long, exp_bp, exp_sd in cases:
+      with self.subTest(case=name):
+        base = _make_ui_state()
+        paused = _make_ui_state()
+        paused.blinker_pause_lateral_control = True
+        paused.blinker_min_lateral_control_speed = 20
+        for st, blinker in ((base, False), (paused, True)):
+          st.sm.data["selfdriveState"] = SimpleNamespace(enabled=ss_en, state=ss_st)
+          st.sm.data["selfdriveStateSP"] = SimpleNamespace(mads=SimpleNamespace(available=mads_av, enabled=mads_en, state=mads_st))
+          st.sm.data["onroadEvents"] = evts
+          st.sm.recv_frame["onroadEvents"] = 11 if has_evt else 10
+          st.sm.data["carState"] = SimpleNamespace(leftBlinker=blinker, rightBlinker=False, vEgo=5.0)
+          st.sm.recv_frame["carState"] = 11
+          with mock.patch.object(ui_state_mod.time, "monotonic", return_value=100.0):
+            st._update_status()
+
+        self.assertEqual(paused.lat_status, exp_lat)
+        self.assertEqual(paused.long_status, exp_long)
+        self.assertEqual(paused.lat_blinker_paused, exp_bp)
+        self.assertEqual(paused.lat_soft_disabling, exp_sd)
+        # Combined UI status and longitudinal status are 100% isolated from blinker pause
+        self.assertEqual(paused.status, base.status)
+        self.assertEqual(paused.long_status, base.long_status)
+
+  def test_blinker_pause_differential_parity_and_params(self):
+    # Differential parity against upstream BlinkerPauseLateral across imperial/metric, hazards, boundaries, delays, toggle-off
+    for is_metric, min_speed, delay in ((False, 20, 0), (False, 20, 2), (True, 20, 2), (False, 30, 1)):
+      with self.subTest(is_metric=is_metric, min_speed=min_speed, delay=delay):
+        ref = BlinkerPauseLateral()
+        ref.enabled = True
+        ref.is_metric = is_metric
+        ref.min_speed = min_speed
+        ref.reengage_delay = delay
+        ref.blinker_off_timer = 0.0
+
+        st = _make_ui_state()
+        st.reset_blinker_pause_lateral()
+        st.blinker_pause_lateral_control = True
+        st.is_metric = is_metric
+        st.blinker_min_lateral_control_speed = min_speed
+        st.blinker_lateral_reengage_delay = delay
+
+        thresh = min_speed * (CV.KPH_TO_MS if is_metric else CV.MPH_TO_MS)
+        dt = 0.01
+        t = 10.0
+        sequence = [
+          # (enabled, left, right, v_ego, steps)
+          (True, False, False, thresh - 1.0, 5),
+          (True, True, True, thresh - 1.0, 5),      # hazards -> False
+          (True, True, False, thresh, 5),           # exact threshold -> False (strict <)
+          (True, True, False, thresh - 0.01, 10),   # just below threshold -> True
+          (True, False, False, thresh - 0.01, 120), # countdown running (1.2 s)
+          (False, False, False, thresh - 0.01, 20), # disabled mid-countdown -> False (retains timer)
+          (True, False, False, thresh - 0.01, 120), # re-enabled -> finishes remaining countdown
+          (True, False, True, thresh - 0.5, 10),    # right blinker below threshold -> True
+          (True, False, True, thresh + 1.0, 250),   # speed crosses above threshold while signaling
+        ]
+        first = True
+        for enabled, left, right, v_ego, steps in sequence:
+          ref.enabled = enabled
+          st.blinker_pause_lateral_control = enabled
+          cs = SimpleNamespace(leftBlinker=left, rightBlinker=right, vEgo=v_ego)
+          for _ in range(steps):
+            if not first:
+              t += dt
+            first = False
+            got = st.update_blinker_pause_lateral(cs, t)
+            exp = ref.update(cs, DT_CTRL=dt)
+            self.assertEqual(got, exp)
+
+    # Real test-scoped Params seeding + update_params (ParamKeyType.INT via put_bool / put) and None-safe fallback
+    p = Params()
+    p.put_bool("BlinkerPauseLateralControl", True, block=True)
+    p.put("BlinkerMinLateralControlSpeed", 35, block=True)
+    p.put("BlinkerLateralReengageDelay", 3, block=True)
+    st_p = _make_ui_state()
+    st_p.params = p
+    st_p._update_blinker_pause_params()
+    self.assertTrue(st_p.blinker_pause_lateral_control)
+    self.assertEqual(st_p.blinker_min_lateral_control_speed, 35)
+    self.assertEqual(st_p.blinker_lateral_reengage_delay, 3)
+
+    st_none = _make_ui_state()
+    st_none.params = mock.MagicMock()
+    st_none.params.get_bool.return_value = True
+    st_none.params.get.return_value = None
+    st_none._update_blinker_pause_params()
+    self.assertEqual(st_none.blinker_min_lateral_control_speed, 20)
+    self.assertEqual(st_none.blinker_lateral_reengage_delay, 0)
+
+  def test_blinker_pause_non_ss_frames_prearm_cornering_and_ignition_reset(self):
+    st = _make_ui_state()
+    st.reset_blinker_pause_lateral()
+    st.blinker_pause_lateral_control = True
+    st.blinker_min_lateral_control_speed = 20
+    st.blinker_lateral_reengage_delay = 2
+
+    # 1. carState arrives BEFORE selfdriveState with blinker active -> blinker_dirty not dropped once selfdriveState arrives
+    st.sm.recv_frame["selfdriveState"] = 10  # stale
+    st.sm.recv_frame["carState"] = 11
+    st.sm.updated = {"selfdriveState": False, "selfdriveStateSP": False, "onroadEvents": False}
+    st.sm.data["selfdriveState"] = SimpleNamespace(enabled=False, state=OpenpilotState.disabled)
+    st.sm.data["selfdriveStateSP"] = SimpleNamespace(mads=SimpleNamespace(available=True, enabled=True, state=MADSState.enabled))
+    st.sm.data["onroadEvents"] = []
+    st.sm.data["carState"] = SimpleNamespace(leftBlinker=True, rightBlinker=False, vEgo=4.0)
+    with mock.patch.object(ui_state_mod.time, "monotonic", return_value=10.0):
+      st._update_status()
+    self.assertEqual(st.lat_status, UIStatus.DISENGAGED)
+
+    # Next frame: selfdriveState becomes received_since_started without ss_updated -> blinker_dirty triggers update
+    st.sm.frame = 12
+    st.sm.recv_frame["selfdriveState"] = 12
+    with mock.patch.object(ui_state_mod.time, "monotonic", return_value=10.02):
+      st._update_status()
+    self.assertEqual(st.lat_status, UIStatus.OVERRIDE)
+    self.assertTrue(st.lat_blinker_paused)
+    self.assertTrue(st._lat_override_from_blinker_only)
+
+    # 2. Stalk turns off; countdown runs on non-ss_updated frames and restores ENGAGED on expiry
+    st.sm.data["carState"] = SimpleNamespace(leftBlinker=False, rightBlinker=False, vEgo=4.0)
+    st.sm.frame = 13
+    with mock.patch.object(ui_state_mod.time, "monotonic", return_value=11.0):
+      st._update_status()
+    self.assertEqual(st.lat_status, UIStatus.OVERRIDE)
+    st.sm.frame = 14
+    with mock.patch.object(ui_state_mod.time, "monotonic", return_value=12.1):
+      st._update_status()
+    self.assertEqual(st.lat_status, UIStatus.ENGAGED)
+    self.assertFalse(st.lat_blinker_paused)
+
+    # 3. Pre-arming delay while ARMED (mads.enabled=False): wheel stays DISENGAGED, then LTA mid-delay shows OVERRIDE
+    st.sm.frame = 15
+    st.sm.updated["selfdriveStateSP"] = True
+    st.sm.data["selfdriveStateSP"] = SimpleNamespace(mads=SimpleNamespace(available=True, enabled=False, state=MADSState.disabled))
+    st.sm.data["carState"] = SimpleNamespace(leftBlinker=True, rightBlinker=False, vEgo=3.0)
+    with mock.patch.object(ui_state_mod.time, "monotonic", return_value=20.0):
+      st._update_status()
+    self.assertEqual(st.lat_status, UIStatus.DISENGAGED)
+
+    st.sm.frame = 16
+    st.sm.updated["selfdriveStateSP"] = False
+    st.sm.data["carState"] = SimpleNamespace(leftBlinker=False, rightBlinker=False, vEgo=3.0)
+    with mock.patch.object(ui_state_mod.time, "monotonic", return_value=20.5):
+      st._update_status()
+    self.assertEqual(st.lat_status, UIStatus.DISENGAGED)
+
+    st.sm.frame = 17
+    st.sm.updated["selfdriveStateSP"] = True
+    st.sm.data["selfdriveStateSP"] = SimpleNamespace(mads=SimpleNamespace(available=True, enabled=True, state=MADSState.enabled))
+    with mock.patch.object(ui_state_mod.time, "monotonic", return_value=21.0):
+      st._update_status()
+    self.assertEqual(st.lat_status, UIStatus.OVERRIDE)
+    self.assertTrue(st.lat_blinker_paused)
+
+    # 4. Real 90-degree turn: >3 Nm torque override clears _lat_override_from_blinker_only, recovers after >=0.3 s
+    st.sm.frame = 18
+    st.sm.data["carState"] = SimpleNamespace(leftBlinker=True, rightBlinker=False, vEgo=4.0)
+    st.sm.data["selfdriveStateSP"] = SimpleNamespace(mads=SimpleNamespace(available=True, enabled=True, state=MADSState.overriding))
+    with mock.patch.object(ui_state_mod.time, "monotonic", return_value=30.0):
+      st._update_status()
+    self.assertEqual(st.lat_status, UIStatus.OVERRIDE)
+    self.assertFalse(st.lat_blinker_paused)
+    self.assertFalse(st._lat_override_from_blinker_only)
+
+    # Release steering torque while still signaling: <0.3 s keeps False, >=0.3 s recovers True even with ss_updated=False
+    st.sm.frame = 19
+    st.sm.data["selfdriveStateSP"] = SimpleNamespace(mads=SimpleNamespace(available=True, enabled=True, state=MADSState.enabled))
+    with mock.patch.object(ui_state_mod.time, "monotonic", return_value=30.15):
+      st._update_status()
+    self.assertTrue(st.lat_blinker_paused)
+    self.assertFalse(st._lat_override_from_blinker_only)
+
+    st.sm.frame = 20
+    st.sm.updated["selfdriveStateSP"] = False
+    with mock.patch.object(ui_state_mod.time, "monotonic", return_value=30.35):
+      st._update_status()
+    self.assertTrue(st._lat_override_from_blinker_only)
+
+    # 5. Offroad + new ignition resets timer & ignores stale prior-drive carState
+    st.started = False
+    st.sm.frame = 21
+    with mock.patch.object(ui_state_mod.time, "monotonic", return_value=31.0):
+      st._update_status()
+    self.assertEqual(st._blinker_pause_timer, 0.0)
+    self.assertFalse(st._blinker_pause_active)
+    self.assertFalse(st._lat_override_from_blinker_only)
+
+    st.started = True
+    st.sm.frame = 22
+    with mock.patch.object(ui_state_mod.time, "monotonic", return_value=32.0):
+      st._update_status()
+    st.sm.frame = 23
+    st.sm.recv_frame["selfdriveState"] = 23
+    st.sm.recv_frame["selfdriveStateSP"] = 23
+    st.sm.updated["selfdriveState"] = True
+    st.sm.updated["selfdriveStateSP"] = True
+    # carState recv_frame is still 11 (< _started_frame=22) -> must NOT trigger blinker pause
+    with mock.patch.object(ui_state_mod.time, "monotonic", return_value=32.02):
+      st._update_status()
+    self.assertEqual(st.lat_status, UIStatus.ENGAGED)
+    self.assertFalse(st.lat_blinker_paused)
+
+  def test_blinker_pause_headless_rendering_hold_and_critical_wheel(self):
+    hud, long_ind = _make_renderers()
+    long_ind.set_should_draw(True)
+    rect = rl.Rectangle(0, 0, 72, 240)
+
+    class _RenderSM:
+      def __init__(self):
+        self.frame = 0
+        self.data = {
+          "carState": SimpleNamespace(steeringAngleDeg=0.0, vEgoCluster=0.0),
+          "selfdriveState": SimpleNamespace(personality=SimpleNamespace(raw=1)),
+          "controlsState": SimpleNamespace(lateralControlState=SimpleNamespace(which=lambda: "torqueState")),
+          "carOutput": SimpleNamespace(actuatorsOutput=SimpleNamespace(torque=0.0)),
+          "carControl": SimpleNamespace(latActive=False),
+          "vehicleParameters": SimpleNamespace(roll=0.0),
+        }
+
+      def __getitem__(self, key: str):
+        return self.data[key]
+
+    sm = _RenderSM()
+    t_now = [100.0]
+
+    def step_render(lat_st, long_st, *, lat_bp=False, lat_sd=False, blinker_only=False, one_blinker=False, critical=False, frames=1, dt=0.016):
+      wheel_draws: list = []
+      dial_draws: list = []
+      hud.set_wheel_critical_icon(critical)
+      with (
+        mock.patch.object(ui_state, "sm", sm),
+        mock.patch.object(ui_state, "started", True),
+        mock.patch.object(ui_state, "has_longitudinal_control", False),
+        mock.patch.object(ui_state, "status", UIStatus.ENGAGED if long_st == UIStatus.ENGAGED else UIStatus.LAT_ONLY),
+        mock.patch.object(ui_state, "lat_status", lat_st),
+        mock.patch.object(ui_state, "long_status", long_st),
+        mock.patch.object(ui_state, "lat_blinker_paused", lat_bp),
+        mock.patch.object(ui_state, "lat_soft_disabling", lat_sd),
+        mock.patch.object(ui_state, "_lat_override_from_blinker_only", blinker_only),
+        mock.patch.object(ui_state, "one_blinker_active", one_blinker),
+        mock.patch.object(ui_state, "received_since_started", return_value=True),
+        mock.patch.object(status_mod.rl, "get_time", side_effect=lambda: t_now[0]),
+        mock.patch.object(hud_mod.rl, "draw_texture_pro", side_effect=lambda *args: wheel_draws.append(args)),
+        mock.patch.object(li_mod.rl, "draw_texture_ex", side_effect=lambda *args: dial_draws.append(args)),
+      ):
+        for _ in range(frames):
+          sm.frame += 1
+          t_now[0] += dt
+          wheel_draws.clear()
+          dial_draws.clear()
+          hud._draw_steering_wheel(rect)
+          long_ind._render(rect)
+      w_map = {id(c[0]): _rgba(c[5]) for c in wheel_draws}
+      d_map = {id(c[0]): _rgba(c[4]) for c in dial_draws}
+      return (
+        w_map.get(id(hud._txt_wheel)),
+        w_map.get(id(hud._txt_wheel_highlight)),
+        d_map.get(id(long_ind._txt_speed_dial)),
+        d_map.get(id(long_ind._txt_speed_dial_highlight)),
+      )
+
+    # 1. LON_AND_LAT blinker pause: solid white wheel (0 glow) + green speed_dial (255 glow)
+    w, wg, d, dg = step_render(UIStatus.OVERRIDE, UIStatus.ENGAGED, lat_bp=True, blinker_only=True, one_blinker=True, frames=90)
+    self.assertEqual(w, (255, 255, 255, 255))
+    self.assertIsNone(wg)
+    self.assertEqual(d, (0, 255, 64, 255))
+    self.assertEqual(dg, (255, 255, 255, 255))
+
+    # 2. Stalk cancels (one_blinker=False): immediate fade starts on frame 1 (zero 0.3s hold!)
+    w1, _, _, _ = step_render(UIStatus.ENGAGED, UIStatus.ENGAGED, lat_bp=False, blinker_only=True, one_blinker=False, frames=1)
+    assert w1 is not None
+    self.assertLess(w1[0], 255)  # already fading toward green on frame 1
+    w_end, wg_end, _, _ = step_render(UIStatus.ENGAGED, UIStatus.ENGAGED, lat_bp=False, blinker_only=True, one_blinker=False, frames=90)
+    self.assertEqual(w_end, (0, 255, 64, 255))
+    self.assertEqual(wg_end, (255, 255, 255, 255))
+
+    # 3. Speed-boundary bounce while one_blinker=True preserves 0.3s OVERRIDE_HOLD
+    step_render(UIStatus.OVERRIDE, UIStatus.DISENGAGED, lat_bp=True, blinker_only=True, one_blinker=True, frames=90)
+    w_hold, wg_hold, d_lat, dg_lat = step_render(
+      UIStatus.ENGAGED, UIStatus.DISENGAGED, lat_bp=False, blinker_only=True, one_blinker=True, frames=5, dt=0.02
+    )
+    self.assertEqual(w_hold, (255, 255, 255, 255))  # still held white (< 0.3 s)
+    self.assertIsNone(wg_hold)
+    self.assertEqual(d_lat, (255, 255, 255, round(255 * DIMMED_ICON_ALPHA)))
+    self.assertIsNone(dg_lat)
+
+    # 4. Critical alert (FCW) during blinker pause -> WHEEL_ORANGE + 255 glow, and ZERO white flash on stalk cancel or softDisabling
+    w_crit, wg_crit, _, _ = step_render(
+      UIStatus.OVERRIDE, UIStatus.ENGAGED, lat_bp=True, blinker_only=True, one_blinker=True, critical=True, frames=90
+    )
+    self.assertEqual(w_crit, (WHEEL_ORANGE.r, WHEEL_ORANGE.g, WHEEL_ORANGE.b, 255))
+    self.assertEqual(wg_crit, (255, 255, 255, 255))
+
+    # Escalate to softDisabling while blinker is STILL ON: must stay bright orange every frame (no 300 ms white flash)
+    for _ in range(10):
+      w_sd, wg_sd, _, _ = step_render(
+        UIStatus.ENGAGED, UIStatus.ENGAGED, lat_bp=False, lat_sd=True, blinker_only=True, one_blinker=True, critical=True, frames=1
+      )
+      assert w_sd is not None and wg_sd is not None
+      self.assertEqual(w_sd[:3], (WHEEL_ORANGE.r, WHEEL_ORANGE.g, WHEEL_ORANGE.b))
+      self.assertEqual(wg_sd[3], 255)
+
+    # Stalk cancel mid-FCW: engaged + weight(OVERRIDE) == 1.0 continuously (zero white dip)
+    step_render(UIStatus.OVERRIDE, UIStatus.ENGAGED, lat_bp=True, blinker_only=True, one_blinker=True, critical=True, frames=90)
+    for _ in range(10):
+      w_fcw, wg_fcw, _, _ = step_render(
+        UIStatus.ENGAGED, UIStatus.ENGAGED, lat_bp=False, blinker_only=True, one_blinker=False, critical=True, frames=1
+      )
+      assert w_fcw is not None and wg_fcw is not None
+      self.assertEqual(w_fcw[:3], (WHEEL_ORANGE.r, WHEEL_ORANGE.g, WHEEL_ORANGE.b))
+      self.assertEqual(wg_fcw[3], 255)
+
+    # 5. Real torque override release preserves full 0.3s OVERRIDE_HOLD and suppresses WHEEL_ORANGE as before
+    w_ovr, wg_ovr, _, _ = step_render(
+      UIStatus.OVERRIDE, UIStatus.ENGAGED, lat_bp=False, blinker_only=False, one_blinker=False, critical=True, frames=90
+    )
+    self.assertEqual(w_ovr, (255, 255, 255, 255))
+    self.assertIsNone(wg_ovr)
+    w_ovr_hold, _, _, _ = step_render(
+      UIStatus.ENGAGED, UIStatus.ENGAGED, lat_bp=False, blinker_only=False, one_blinker=False, critical=False, frames=5, dt=0.02
+    )
+    self.assertEqual(w_ovr_hold, (255, 255, 255, 255))
+    w_ovr_done, wg_ovr_done, _, _ = step_render(
+      UIStatus.ENGAGED, UIStatus.ENGAGED, lat_bp=False, blinker_only=False, one_blinker=False, critical=False, frames=90, dt=0.02
+    )
+    self.assertEqual(w_ovr_done, (0, 255, 64, 255))
+    self.assertEqual(wg_ovr_done, (255, 255, 255, 255))

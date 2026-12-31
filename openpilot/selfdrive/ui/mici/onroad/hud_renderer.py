@@ -115,7 +115,13 @@ class HudRenderer(Widget):
     self._txt_chestnut_orange: rl.Texture = gui_app.texture('icons_mici/chestnut_orange.png', 61, 36)
     self._chestnut_icon: rl.Texture | None = None
     self._status = StatusFade(0.1)
-    self._lat_status = StatusFade(0.1, lambda: ui_state.lat_status)
+    self._lat_status = StatusFade(
+      0.1,
+      lambda: ui_state.lat_status,
+      hold_fn=lambda: (not ui_state.lat_soft_disabling) and (
+        (not ui_state._lat_override_from_blinker_only) or (ui_state.one_blinker_active and not self._show_wheel_critical)
+      ),
+    )
     self._wheel_critical_filter = FirstOrderFilter(0, 0.1, 1 / gui_app.target_fps)
     self._wheel_angle_filter = FirstOrderFilter(0, 0.1, 1 / gui_app.target_fps)
 
@@ -216,7 +222,9 @@ class HudRenderer(Widget):
 
   def _draw_steering_wheel(self, rect: rl.Rectangle) -> None:
     engaged = self._lat_status.weight(UIStatus.ENGAGED)
-    critical = self._wheel_critical_filter.update(self._show_wheel_critical) * engaged
+    allow_override_critical = ui_state.lat_blinker_paused or ui_state._lat_override_from_blinker_only
+    critical_gate = min(1.0, engaged + (self._lat_status.weight(UIStatus.OVERRIDE) if allow_override_critical else 0.0))
+    critical = self._wheel_critical_filter.update(self._show_wheel_critical) * critical_gate
     status_color = self._lat_status.color({UIStatus.ENGAGED: WHEEL_GREEN, UIStatus.OVERRIDE: WHEEL_WHITE, UIStatus.DISENGAGED: WHEEL_WHITE})
     wheel_color = lerp_color(status_color, WHEEL_ORANGE, critical)
     wheel_txt = self._txt_wheel
@@ -229,7 +237,7 @@ class HudRenderer(Widget):
 
     alpha = 255 * (1 - (1 - DIMMED_ICON_ALPHA) * self._lat_status.weight(UIStatus.DISENGAGED))
     wheel_alpha = min(255, max(0, round(alpha)))
-    highlight_alpha = min(255, max(0, round(alpha * engaged)))
+    highlight_alpha = min(255, max(0, round(alpha * max(engaged, critical))))
     if wheel_alpha > 0:
       rl.draw_texture_pro(wheel_txt, rl.Rectangle(0, 0, wheel_txt.width, wheel_txt.height),
                           rl.Rectangle(pos_x, pos_y, wheel_txt.width, wheel_txt.height),
